@@ -1,0 +1,34 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { formatDate, parseSafeDate } from "./format.ts";
+
+test("parseSafeDate 过滤无效输入与 Invalid Date", () => {
+  assert.equal(parseSafeDate(null), null);
+  assert.equal(parseSafeDate(undefined), null);
+  assert.equal(parseSafeDate(""), null);
+  assert.equal(parseSafeDate("   "), null);
+  assert.equal(parseSafeDate("not-a-valid-date"), null);
+  assert.equal(parseSafeDate(Number.NaN), null);
+  assert.equal(parseSafeDate(Number.POSITIVE_INFINITY), null);
+  assert.equal(parseSafeDate(new Date("invalid")), null);
+  assert.equal(parseSafeDate({}), null);
+  assert.equal(parseSafeDate(true), null);
+
+  const iso = parseSafeDate("2026-09-20T10:00:00.000Z");
+  assert.ok(iso instanceof Date);
+  assert.equal(iso?.toISOString(), "2026-09-20T10:00:00.000Z");
+
+  const fromMs = parseSafeDate(1_700_000_000_000);
+  assert.ok(fromMs instanceof Date);
+  assert.equal(fromMs?.getTime(), 1_700_000_000_000);
+
+  const existing = new Date(1_700_000_000_000);
+  assert.equal(parseSafeDate(existing), existing);
+});
+
+test("formatDate 对 Invalid Date 兜底返回未知时间", () => {
+  assert.equal(formatDate(null), "未知时间");
+  assert.equal(formatDate(undefined), "未知时间");
+  assert.equal(formatDate(new Date("invalid")), "未知时间");
+  assert.notEqual(formatDate(new Date("2026-09-20T10:00:00.000Z")), "未知时间");
+});

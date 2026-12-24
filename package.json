@@ -1,0 +1,52 @@
+{
+  "name": "agent-session-shed",
+  "version": "1.0.0",
+  "description": "Interactive CLI for inspecting, pruning, and maintaining local sessions and SQLite artifacts across Claude Code, Codex, Antigravity, and Antigravity CLI.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "bin": {
+    "agss": "./dist/cli.js",
+    "agent-session-shed": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "dev": "tsx src/cli.ts",
+    "build": "tsup src/cli.ts src/index.ts --format esm --target node22 --platform node --clean",
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test src/*.test.ts src/managers/*.test.ts",
+    "test:bun": "bun test src",
+    "prepublishOnly": "pnpm run typecheck && pnpm run build"
+  },
+  "keywords": [
+    "ai-agent",
+    "cli",
+    "claude-code",
+    "codex",
+    "antigravity",
+    "session-cleaner",
+    "sqlite"
+  ],
+  "dependencies": {
+    "consola": "^3.4.2",
+    "ora": "^9.3.0",
+    "string-width": "^8.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "tsup": "^8.5.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.8.0"
+  }
+}
