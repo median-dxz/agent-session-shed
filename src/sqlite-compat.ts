@@ -1,3 +1,5 @@
+import { t } from "./i18n.ts";
+
 export interface SqliteStatement {
   all(...params: unknown[]): any[];
   run(...params: unknown[]): { changes?: number };
@@ -113,7 +115,9 @@ export async function openSqlite(
     nodeSqlite = await import("node:sqlite");
   } catch (error) {
     throw new Error(
-      `当前环境无法加载 SQLite 模块，请使用 Node 22.5+ 或 Bun 运行: ${error instanceof Error ? error.message : String(error)}`,
+      t().sqlite.loadFailed(
+        error instanceof Error ? error.message : String(error),
+      ),
     );
   }
 

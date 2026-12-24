@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getPathSize, pathExists } from "../fs.ts";
+import { t } from "../i18n.ts";
 import { isSqliteSupported, openSqlite, type SqliteDb } from "../sqlite-compat.ts";
 
 const UUID_REGEX =
@@ -273,10 +274,7 @@ export function createAntigravityStore(rootPath: string): AntigravityStore {
     }
 
     if (!isSqliteSupported()) {
-      return emptySnapshot(
-        true,
-        "当前运行环境缺少原生 SQLite 支持 (需要 Node 22.5+ 或 Bun)",
-      );
+      return emptySnapshot(true, t().common.sqliteUnavailable);
     }
 
     let db: SqliteDb;
@@ -292,12 +290,12 @@ export function createAntigravityStore(rootPath: string): AntigravityStore {
     try {
       const tables = getExistingTables(db);
       if (!tables.has("conversation_summaries")) {
-        return emptySnapshot(true, "conversation_summaries 表不存在");
+        return emptySnapshot(true, t().antigravityStore.missingSummaryTable);
       }
 
       const existingCols = getTableColumns(db, "conversation_summaries");
       if (!existingCols.has("conversation_id")) {
-        return emptySnapshot(true, "conversation_summaries 缺少 conversation_id 列");
+        return emptySnapshot(true, t().antigravityStore.missingConversationIdCol);
       }
 
       const selectedCols = SUMMARY_COLUMNS.filter((col) => existingCols.has(col));
@@ -460,13 +458,10 @@ export function createAntigravityStore(rootPath: string): AntigravityStore {
     if (!isSqliteSupported()) {
       if (options.allowUnsupportedSqlite) {
         return {
-          skippedReason:
-            "当前运行环境缺少原生 SQLite 支持，已跳过 conversation_summaries.db 索引清理",
+          skippedReason: t().antigravityStore.sqliteSkippedDb,
         };
       }
-      throw new Error(
-        "当前运行环境缺少原生 SQLite 支持，无法清理 conversation_summaries.db",
-      );
+      throw new Error(t().antigravityStore.sqliteCannotCleanDb);
     }
 
     const db = await openSqlite(dbPath, { readonly: false });
@@ -514,7 +509,9 @@ export function createAntigravityStore(rootPath: string): AntigravityStore {
         // ignore rollback failure
       }
       throw new Error(
-        `Antigravity 数据库清理失败: ${error instanceof Error ? error.message : String(error)}`,
+        t().antigravityStore.dbCleanupFailed(
+          error instanceof Error ? error.message : String(error),
+        ),
       );
     } finally {
       db.close();

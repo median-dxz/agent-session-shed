@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { main } from "./index.ts";
+import { t } from "./i18n.ts";
 import { AgentCliInterruptedError } from "./ui.ts";
 
 function readVersion(): string {
@@ -27,19 +28,7 @@ function readVersion(): string {
 }
 
 function printHelp() {
-  console.log(`agent-session-shed (agss) v${readVersion()}
-
-Inspect, prune, and maintain local sessions and artifacts across:
-  - Claude Code      (~/.claude/projects)
-  - Codex            (~/.codex)
-  - Antigravity      (~/.gemini/antigravity)
-  - Antigravity CLI  (~/.gemini/antigravity-cli)
-
-Usage:
-  agss               Launch interactive session manager
-  agss --help, -h    Show this help message
-  agss --version, -v Show version
-`);
+  console.log(t().cli.help(readVersion()));
 }
 
 const args = process.argv.slice(2);
@@ -58,6 +47,6 @@ main().catch((error) => {
     return;
   }
 
-  console.error("错误:", error);
+  console.error(t().cli.errorPrefix, error);
   process.exitCode = 1;
 });

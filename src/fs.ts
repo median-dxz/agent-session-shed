@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
+import { t } from "./i18n.ts";
 
 export function getHomePath(...segments: string[]) {
   return path.join(os.homedir(), ...segments);
@@ -95,7 +96,7 @@ function pathOrSymlinkExists(targetPath: string): boolean {
 
 export function assertPathAllowed(targetPath: string, allowedRoots: string[]) {
   if (!targetPath || !targetPath.trim()) {
-    throw new Error(`拒绝删除未授权路径: ${targetPath}`);
+    throw new Error(t().fs.unauthorizedPath(targetPath));
   }
 
   const realTarget = resolveRealPath(targetPath);
@@ -106,7 +107,7 @@ export function assertPathAllowed(targetPath: string, allowedRoots: string[]) {
   });
 
   if (!allowed) {
-    throw new Error(`拒绝删除未授权路径: ${targetPath}`);
+    throw new Error(t().fs.unauthorizedPath(targetPath));
   }
 }
 
@@ -182,7 +183,7 @@ export function deletePaths(targetPaths: string[], allowedRoots: string[]) {
   if (failures.length > 0) {
     const summary = failures.map((f) => `${f.path} (${f.reason})`).join("; ");
     throw new Error(
-      `部分路径删除失败（已释放 ${totalFreed} 字节，失败 ${failures.length} 项）: ${summary}`,
+      t().fs.partialDeleteFailed(totalFreed, failures.length, summary),
     );
   }
 
@@ -282,7 +283,7 @@ function resolveWindowsCommand(command: string): string | null {
 
 function escapeCmdArg(arg: string): string {
   if (/[\r\n\0]/.test(arg)) {
-    throw new Error("命令参数包含非法控制字符");
+    throw new Error(t().fs.invalidControlChars);
   }
   return `"${arg.replace(/"/g, '""')}"`;
 }

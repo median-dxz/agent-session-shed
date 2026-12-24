@@ -4,6 +4,7 @@ import { createAntigravityManager } from "./managers/antigravity.ts";
 import { createAntigravityCliManager } from "./managers/antigravity-cli.ts";
 import { openDirectory } from "./fs.ts";
 import { formatFreedSpace } from "./format.ts";
+import { t } from "./i18n.ts";
 import type {
   AgentManager,
   AgentProject,
@@ -51,7 +52,9 @@ function createManagers(): AgentManager[] {
 }
 
 function getImpactLabel(impact: MaintenanceImpact): string {
-  return impact.kind === "count" ? "预计处理条目" : "预计释放空间";
+  return impact.kind === "count"
+    ? t().flow.impactCountLabel
+    : t().flow.impactSpaceLabel;
 }
 
 function hasImpact(impact: MaintenanceImpact): boolean {
@@ -86,7 +89,7 @@ async function confirmCleanup(
   summary: string,
   impactLabel: string,
   impactValue: string,
-  question = "确认继续？(y/N): ",
+  question = t().flow.confirmProceed,
 ) {
   logger.warn(summary);
   logger.info(`${impactLabel}: ${impactValue}`);
@@ -103,28 +106,29 @@ async function runCleanupWithSpinner(
 
   try {
     const result = await cleanup();
-    spinner.succeed(`${text} 完成`);
+    spinner.succeed(t().flow.spinnerDone(text));
     return result;
   } catch (error) {
-    spinner.fail(`${text} 失败`);
+    spinner.fail(t().flow.spinnerFail(text));
     throw error;
   }
 }
 
 function logMaintenanceResult(label: string, result: CleanupResult, isBatch = false) {
-  const freedDesc =
+  const freedText =
     result.totalFreedBytes != null && result.totalFreedBytes > 0
-      ? `，释放 ${formatFreedSpace(result.totalFreedBytes)}`
-      : "";
-  const prefix = isBatch ? `批量 ${label} 完成！共处理` : `${label} 完成，处理`;
-  logger.success(`${prefix} ${result.itemCount} 个条目${freedDesc}`);
+      ? formatFreedSpace(result.totalFreedBytes)
+      : null;
+  logger.success(
+    t().flow.maintenanceDone(label, result.itemCount, freedText, isBatch),
+  );
 
   const maxDetails = 15;
   for (const detail of result.details.slice(0, maxDetails)) {
     logger.info(detail);
   }
   if (result.details.length > maxDetails) {
-    logger.info(`... 以及另外 ${result.details.length - maxDetails} 条结果`);
+    logger.info(t().flow.moreResults(result.details.length - maxDetails));
   }
 }
 
@@ -135,7 +139,7 @@ async function executeGlobalMaintenancePlan(
   clearScreen();
 
   if (!hasImpact(plan.impact) && (plan.previewItems?.length ?? 0) === 0) {
-    logger.info(`当前没有需要清理的 ${plan.label}。`);
+    logger.info(t().flow.nothingToClean(plan.label));
     await pauseThenClear();
     return false;
   }
@@ -148,17 +152,17 @@ async function executeGlobalMaintenancePlan(
     `${manager.label} -> ${plan.label}: ${plan.description}`,
     getImpactLabel(plan.impact),
     formatMaintenanceImpact(plan.impact),
-    "确认？(y/N): ",
+    t().flow.confirmShort,
   );
 
   if (!confirmed) {
-    logger.info(`已跳过维护动作: ${plan.label}`);
+    logger.info(t().flow.skippedMaintenance(plan.label));
     await pauseThenClear();
     return false;
   }
 
   const result = await runCleanupWithSpinner(
-    `执行 ${manager.label} - ${plan.label}`,
+    t().flow.runningMaintenance(manager.label, plan.label),
     () => manager.runMaintenancePlan(plan.id),
   );
 
@@ -172,7 +176,7 @@ async function executeProjectMaintenancePlan(
   plan: ProjectMaintenancePlan,
 ): Promise<boolean> {
   if (plan.targets.length === 0) {
-    logger.info(`当前没有需要清理的 ${plan.label}。`);
+    logger.info(t().flow.nothingToClean(plan.label));
     await pauseThenClear();
     return false;
   }
@@ -183,9 +187,7 @@ async function executeProjectMaintenancePlan(
     selectedEntries = [plan.targets[0]];
   } else {
     printProjectMaintenanceTargets(plan.label, plan.targets);
-    const subInput = await ask(
-      "\n  选择项目 (序号 / all / Enter 返回 / Ctrl+O 打开): ",
-    );
+    const subInput = await ask(t().flow.promptSelectProjectForMaintenance);
     if (subInput === ASK_OPEN) {
       openDirectory(manager.rootPath);
       await pauseThenClear();
@@ -195,7 +197,7 @@ async function executeProjectMaintenancePlan(
 
     const subIndices = parseSelection(subInput, plan.targets.length);
     if (subIndices.length === 0) {
-      logger.warn("未选中任何项目。");
+      logger.warn(t().flow.noProjectSelected);
       await pauseThenClear();
       return false;
     }
@@ -206,7 +208,7 @@ async function executeProjectMaintenancePlan(
     const entry = selectedEntries[0];
     clearScreen();
     if (!hasImpact(entry.impact)) {
-      logger.info(`当前没有需要清理的 ${plan.label}。`);
+      logger.info(t().flow.nothingToClean(plan.label));
       await pauseThenClear();
       return false;
     }
@@ -215,17 +217,17 @@ async function executeProjectMaintenancePlan(
       `${entry.projectName} -> ${plan.label}: ${plan.description}`,
       getImpactLabel(entry.impact),
       formatMaintenanceImpact(entry.impact),
-      "确认？(y/N): ",
+      t().flow.confirmShort,
     );
 
     if (!confirmed) {
-      logger.info(`已跳过维护动作: ${plan.label}`);
+      logger.info(t().flow.skippedMaintenance(plan.label));
       await pauseThenClear();
       return false;
     }
 
     const result = await runCleanupWithSpinner(
-      `执行 ${manager.label} - ${plan.label}`,
+      t().flow.runningMaintenance(manager.label, plan.label),
       () => manager.runMaintenancePlan(plan.id, [entry.projectId]),
     );
 
@@ -236,7 +238,7 @@ async function executeProjectMaintenancePlan(
 
   const validEntries = selectedEntries.filter((entry) => hasImpact(entry.impact));
   if (validEntries.length === 0) {
-    logger.info(`所选项目中没有需要清理的 ${plan.label}。`);
+    logger.info(t().flow.nothingToCleanInSelected(plan.label));
     await pauseThenClear();
     return false;
   }
@@ -246,20 +248,20 @@ async function executeProjectMaintenancePlan(
   printBatchMaintenanceSummary(plan.label, validEntries.length, impactText);
 
   const confirmed = await confirmCleanup(
-    `在 ${validEntries.length} 个项目中批量执行 [${plan.label}]`,
+    t().flow.batchMaintenanceSummary(validEntries.length, plan.label),
     getImpactLabel(batchImpact),
     impactText,
-    "确认执行？(y/N): ",
+    t().flow.confirmExecute,
   );
 
   if (!confirmed) {
-    logger.info(`已取消批量执行 ${plan.label}`);
+    logger.info(t().flow.cancelledBatchMaintenance(plan.label));
     await pauseThenClear();
     return false;
   }
 
   const result = await runCleanupWithSpinner(
-    `正在对 ${validEntries.length} 个项目执行 ${plan.label}`,
+    t().flow.runningBatchMaintenance(validEntries.length, plan.label),
     () =>
       manager.runMaintenancePlan(
         plan.id,
@@ -277,18 +279,18 @@ async function runManagerMaintenanceMenu(
   initialPlans: MaintenancePlan[],
 ) {
   if (initialPlans.length === 0) {
-    logger.info("当前管理器没有可执行的快捷维护动作。");
+    logger.info(t().flow.noMaintenanceActions);
     await pauseThenClear();
     return;
   }
 
   printMaintenanceMenu(manager, initialPlans);
-  const input = await ask("\n  选择清理动作 (序号 / all / Enter 返回): ");
+  const input = await ask(t().flow.promptSelectMaintenance);
   if (input === ASK_BACK || !input.trim()) return;
 
   const selectedIndices = parseSelection(input, initialPlans.length);
   if (selectedIndices.length === 0) {
-    logger.warn("未选中任何维护动作。");
+    logger.warn(t().flow.noMaintenanceSelected);
     await pauseThenClear();
     return;
   }
@@ -304,7 +306,7 @@ async function runManagerMaintenanceMenu(
     const plan = currentPlans.find((item) => item.id === ref.id);
 
     if (!plan) {
-      logger.info(`${ref.label} 已无需清理，已跳过。`);
+      logger.info(t().flow.maintenanceAlreadyClean(ref.label));
       await pauseThenClear();
       continue;
     }
@@ -322,15 +324,19 @@ async function runManagerMaintenanceMenu(
 
 async function handleProject(manager: AgentManager, project: AgentProject) {
   while (true) {
-    const spinner = createSpinner(`读取 ${manager.label} 项目会话: ${project.name}`).start();
+    const spinner = createSpinner(
+      t().flow.loadingProject(manager.label, project.name),
+    ).start();
     let conversations: ConversationItem[];
 
     try {
       conversations = await manager.listConversations(project.id);
-      spinner.succeed(`已读取 ${project.name} 的 ${conversations.length} 个条目`);
+      spinner.succeed(
+        t().flow.loadedProject(project.name, conversations.length),
+      );
       await sleep(500);
     } catch (error) {
-      spinner.fail(`读取 ${project.name} 失败`);
+      spinner.fail(t().flow.failedProject(project.name));
       await sleep(500);
       throw error;
     }
@@ -341,9 +347,7 @@ async function handleProject(manager: AgentManager, project: AgentProject) {
       printConversations(project, conversations);
     }
 
-    const input = await ask(
-      "\n  删除条目 (序号 / all / Enter 返回 / Ctrl+O 打开): ",
-    );
+    const input = await ask(t().flow.promptDeleteItems);
 
     if (input === ASK_OPEN) {
       const openTarget =
@@ -358,7 +362,7 @@ async function handleProject(manager: AgentManager, project: AgentProject) {
 
     const selectedIndices = parseSelection(input, conversations.length);
     if (selectedIndices.length === 0) {
-      logger.warn("未选中任何条目。");
+      logger.warn(t().flow.noItemSelected);
       await pauseThenClear();
       continue;
     }
@@ -373,7 +377,7 @@ async function handleProject(manager: AgentManager, project: AgentProject) {
     let cancelled = false;
     for (const warning of plan.warnings) {
       if (!warning.requiresExplicitConfirm) continue;
-      const rawPrompt = warning.confirmPrompt ?? "仍要继续？(y/N): ";
+      const rawPrompt = warning.confirmPrompt ?? t().flow.confirmContinue;
       const promptText = rawPrompt.endsWith(" ") ? rawPrompt : `${rawPrompt} `;
       const answer = await ask(`  ${promptText}`);
       if (
@@ -387,7 +391,7 @@ async function handleProject(manager: AgentManager, project: AgentProject) {
     }
 
     if (cancelled) {
-      logger.info("已取消删除。");
+      logger.info(t().flow.cancelledDelete);
       await pauseThenClear();
       continue;
     }
@@ -395,29 +399,36 @@ async function handleProject(manager: AgentManager, project: AgentProject) {
     const totalAffected = plan.selectedIds.length + plan.cascadeCount;
     const summary =
       plan.cascadeCount > 0
-        ? `将删除 ${plan.selectedIds.length} 个选中条目（含级联 ${plan.cascadeCount} 个子会话，共 ${totalAffected} 个）`
-        : `将删除 ${plan.selectedIds.length} 个条目`;
+        ? t().flow.deleteSummaryWithCascade(
+            plan.selectedIds.length,
+            plan.cascadeCount,
+            totalAffected,
+          )
+        : t().flow.deleteSummary(plan.selectedIds.length);
 
     const confirmed = await confirmCleanup(
       summary,
-      "预计释放空间",
+      t().flow.impactSpaceLabel,
       formatFreedSpace(plan.estimatedFreedBytes),
-      `确认删除 ${totalAffected} 个条目？(y/N): `,
+      t().flow.confirmDelete(totalAffected),
     );
 
     if (!confirmed) {
-      logger.info("已取消删除。");
+      logger.info(t().flow.cancelledDelete);
       await pauseThenClear();
       continue;
     }
 
     const result = await runCleanupWithSpinner(
-      `删除 ${manager.label} 条目`,
+      t().flow.deletingItems(manager.label),
       () => manager.deleteConversations(plan),
     );
 
     logger.success(
-      `删除完成，处理 ${result.itemCount} 个条目，释放 ${formatFreedSpace(result.totalFreedBytes)}`,
+      t().flow.deleteDone(
+        result.itemCount,
+        formatFreedSpace(result.totalFreedBytes),
+      ),
     );
     for (const detail of result.details) {
       logger.info(detail);
@@ -428,15 +439,19 @@ async function handleProject(manager: AgentManager, project: AgentProject) {
 
 async function runManager(manager: AgentManager) {
   while (true) {
-    const spinner = createSpinner(`扫描 ${manager.label} 项目`).start();
+    const spinner = createSpinner(
+      t().flow.scanningProjects(manager.label),
+    ).start();
     let projects: AgentProject[];
 
     try {
       projects = await manager.listProjects({ forceRefresh: true });
-      spinner.succeed(`已扫描 ${manager.label}，找到 ${projects.length} 个项目`);
+      spinner.succeed(
+        t().flow.scannedProjects(manager.label, projects.length),
+      );
       await sleep(500);
     } catch (error) {
-      spinner.fail(`扫描 ${manager.label} 项目失败`);
+      spinner.fail(t().flow.scanFailed(manager.label));
       await sleep(500);
       throw error;
     }
@@ -447,17 +462,19 @@ async function runManager(manager: AgentManager) {
     clearScreen();
 
     if (projects.length === 0) {
-      logger.warn(`没有发现 ${manager.label} 项目。`);
+      logger.warn(t().flow.noProjectsFound(manager.label));
     } else {
       printProjects(manager, projects);
     }
 
-    const quickText = hasMaintenance ? " / c 快捷清理" : "";
-    const footer = formatTitle(`${manager.label} 管理器`, `根目录: ${manager.rootPath}`);
+    const footer = formatTitle(
+      t().flow.managerFooterTitle(manager.label),
+      t().flow.managerFooterRoot(manager.rootPath),
+    );
     const promptText =
       projects.length > 0
-        ? `\n  选择项目 (序号 / all${quickText} / Enter 返回 / Ctrl+O 打开): `
-        : `\n  选择操作 (${hasMaintenance ? "c 快捷清理 / " : ""}Enter 返回 / Ctrl+O 打开): `;
+        ? t().flow.promptSelectProject(hasMaintenance)
+        : t().flow.promptEmptyManager(hasMaintenance);
     const input = await ask(promptText, footer);
 
     if (input === ASK_OPEN) {
@@ -475,7 +492,7 @@ async function runManager(manager: AgentManager) {
 
     const selectedIndices = parseSelection(input, projects.length);
     if (selectedIndices.length === 0) {
-      logger.warn("未选中任何项目。");
+      logger.warn(t().flow.noProjectSelected);
       await pauseThenClear();
       continue;
     }
@@ -499,7 +516,7 @@ export async function main() {
 
     const selected = await selectManager(selections);
     if (!selected) {
-      logger.info("已退出会话管理器。");
+      logger.info(t().flow.exited);
       return;
     }
 
@@ -511,7 +528,10 @@ export async function main() {
 
     if (!selected.selection.availability.ok) {
       logger.warn(
-        `${selected.selection.manager.label} 当前不可用: ${selected.selection.availability.reason ?? "未知原因"}`,
+        t().flow.managerUnavailable(
+          selected.selection.manager.label,
+          selected.selection.availability.reason ?? t().common.unknownReason,
+        ),
       );
       await pauseThenClear();
       continue;

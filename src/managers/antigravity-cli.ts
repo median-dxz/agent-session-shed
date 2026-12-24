@@ -11,6 +11,7 @@ import {
   writeJsonLines,
 } from "../fs.ts";
 import { cleanPreviewText, formatSize, parseSafeDate } from "../format.ts";
+import { t } from "../i18n.ts";
 import type {
   AgentManager,
   AgentProject,
@@ -33,7 +34,6 @@ import {
 } from "./antigravity-store.ts";
 
 const GLOBAL_PROJECT_ID = "__GLOBAL__";
-const GLOBAL_PROJECT_NAME = "(全局或无工作区)";
 
 interface CliHistoryRow {
   display?: string;
@@ -241,7 +241,7 @@ export function createAntigravityCliManager(customRoot?: string): AgentManager {
       const summaryTitle =
         row.title?.trim() ||
         row.preview?.trim() ||
-        `会话 ${row.conversation_id.slice(0, 8)}`;
+        t().common.sessionFallback(row.conversation_id.slice(0, 8));
       titleByConversationId.set(row.conversation_id, summaryTitle);
     }
 
@@ -309,7 +309,7 @@ export function createAntigravityCliManager(customRoot?: string): AgentManager {
         summaryTitle ||
         previewFromTranscript ||
         firstPrompt ||
-        `会话 ${sessionId.slice(0, 8)}`;
+        t().common.sessionFallback(sessionId.slice(0, 8));
       const preview =
         previewFromTranscript || summaryPreview || firstPrompt || title;
       titleByConversationId.set(sessionId, title);
@@ -339,13 +339,13 @@ export function createAntigravityCliManager(customRoot?: string): AgentManager {
             id: parentId,
             title: parentExists
               ? titleByConversationId.get(parentId)
-              : `${parentId.slice(0, 8)} (已删除)`,
+              : t().common.deletedParent(parentId.slice(0, 8)),
             isOrphan: !parentExists,
           };
         } else {
           parent = {
             id: "",
-            title: "(已删除)",
+            title: t().common.deletedTag,
             isOrphan: true,
           };
         }
@@ -383,12 +383,13 @@ export function createAntigravityCliManager(customRoot?: string): AgentManager {
       bucket.totalSizeBytes += sizeBytes;
     }
 
+    const globalProjectName = t().antigravity.cliGlobalProjectName;
     const baseNameCounts = new Map<string, number>();
     for (const bucket of workspaceBuckets.values()) {
       if (bucket.conversations.length === 0) continue;
       const baseName = bucket.rootPath
         ? path.basename(bucket.rootPath) || bucket.rootPath
-        : GLOBAL_PROJECT_NAME;
+        : globalProjectName;
       baseNameCounts.set(baseName, (baseNameCounts.get(baseName) ?? 0) + 1);
     }
 
@@ -404,7 +405,7 @@ export function createAntigravityCliManager(customRoot?: string): AgentManager {
 
       const baseName = bucket.rootPath
         ? path.basename(bucket.rootPath) || bucket.rootPath
-        : GLOBAL_PROJECT_NAME;
+        : globalProjectName;
       const isDuplicate = (baseNameCounts.get(baseName) ?? 0) > 1;
       const name =
         isDuplicate && bucket.rootPath
@@ -476,7 +477,7 @@ export function createAntigravityCliManager(customRoot?: string): AgentManager {
     rootPath,
     async isAvailable() {
       if (!pathExists(rootPath)) {
-        return { ok: false, reason: `未找到 ${rootPath}` };
+        return { ok: false, reason: t().common.notFound(rootPath) };
       }
       return { ok: true };
     },
@@ -509,13 +510,15 @@ export function createAntigravityCliManager(customRoot?: string): AgentManager {
       if (cascade.descendantIds.length > 0) {
         warnings.push({
           severity: "warn",
-          message: `将同步级联删除 ${cascade.descendantIds.length} 个关联的子 Agent 会话`,
+          message: t().antigravity.cascadeWarning(cascade.descendantIds.length),
         });
       }
       if (snapshot.dbSnapshot.dbExists && !snapshot.dbSnapshot.dbHealthy) {
         warnings.push({
           severity: "info",
-          message: `当前无法读取 conversation_summaries.db（${snapshot.dbSnapshot.dbError ?? "未知原因"}），仅清理本地文件与 history.jsonl`,
+          message: t().antigravity.cliDbUnreadablePlanWarning(
+            snapshot.dbSnapshot.dbError ?? t().common.unknownReason,
+          ),
         });
       }
 
@@ -552,7 +555,9 @@ export function createAntigravityCliManager(customRoot?: string): AgentManager {
 
       let skippedReason: string | undefined;
       if (dbSnapshot.dbExists && !dbSnapshot.dbHealthy) {
-        skippedReason = `当前无法读取 conversation_summaries.db（${dbSnapshot.dbError ?? "未知原因"}），已跳过数据库索引清理`;
+        skippedReason = t().antigravity.cliDbUnreadableSkipped(
+          dbSnapshot.dbError ?? t().common.unknownReason,
+        );
       } else {
         const dbRes = await store.deleteSummaries(cascade.allIds, {
           allowUnsupportedSqlite: true,
@@ -569,12 +574,12 @@ export function createAntigravityCliManager(customRoot?: string): AgentManager {
           prevSnapshot?.titleByConversationId.get(id) ||
           dbSnapshot.rowsById.get(id)?.title?.trim() ||
           id.slice(0, 8);
-        return `已删除 Antigravity CLI 会话 ${title}`;
+        return t().antigravity.deletedCliSession(title);
       });
 
       if (cascade.descendantIds.length > 0) {
         details.push(
-          `已联动级联清理 ${cascade.descendantIds.length} 个子 Agent 会话`,
+          t().antigravity.cascadedCleaned(cascade.descendantIds.length),
         );
       }
       if (skippedReason) {
@@ -601,8 +606,8 @@ export function createAntigravityCliManager(customRoot?: string): AgentManager {
         plans.push({
           scope: "global",
           id: "cleanOrphanBrains",
-          label: "清理残留 brain 目录",
-          description: `删除 brain 目录下在历史记录或会话列表中已不存在的 ${brains.length} 个残留目录`,
+          label: t().antigravity.cleanOrphanBrainsLabel,
+          description: t().antigravity.cliCleanOrphanBrainsDesc(brains.length),
           impact: { kind: "bytes", totalBytes },
           previewItems: brains.map((r) => ({
             id: r.id,
@@ -620,8 +625,10 @@ export function createAntigravityCliManager(customRoot?: string): AgentManager {
         plans.push({
           scope: "global",
           id: "cleanOrphanAnnotations",
-          label: "清理残留 annotations 文件",
-          description: `删除 annotations 目录下在历史记录或会话列表中已不存在的 ${annotations.length} 个孤儿 .pbtxt 文件`,
+          label: t().antigravity.cleanOrphanAnnotationsLabel,
+          description: t().antigravity.cliCleanOrphanAnnotationsDesc(
+            annotations.length,
+          ),
           impact: { kind: "bytes", totalBytes },
           previewItems: annotations.map((r) => ({
             id: r.id,
@@ -640,7 +647,9 @@ export function createAntigravityCliManager(customRoot?: string): AgentManager {
           itemCount: 0,
           totalFreedBytes: 0,
           details: [
-            `conversation_summaries.db 不可读，已跳过维护清理${snapshot.dbSnapshot.dbError ? `: ${snapshot.dbSnapshot.dbError}` : ""}`,
+            t().antigravity.cliDbUnreadableSkipMaintenance(
+              snapshot.dbSnapshot.dbError,
+            ),
           ],
         };
       }
@@ -652,7 +661,7 @@ export function createAntigravityCliManager(customRoot?: string): AgentManager {
           return {
             itemCount: 0,
             totalFreedBytes: 0,
-            details: ["没有发现残留 annotations 文件"],
+            details: [t().antigravity.noOrphanAnnotations],
           };
         }
 
@@ -666,20 +675,25 @@ export function createAntigravityCliManager(customRoot?: string): AgentManager {
           itemCount: annotations.length,
           totalFreedBytes,
           details: [
-            `已清理 ${annotations.length} 个孤儿 annotations 文件 (${formatSize(totalFreedBytes)})`,
+            t().antigravity.cleanedOrphanAnnotations(
+              annotations.length,
+              formatSize(totalFreedBytes),
+            ),
           ],
         };
       }
 
       if (actionId !== "cleanOrphanBrains") {
-        throw new Error(`Antigravity CLI 不支持动作: ${actionId}`);
+        throw new Error(
+          t().antigravity.unsupportedAction("Antigravity CLI", actionId),
+        );
       }
 
       if (brains.length === 0) {
         return {
           itemCount: 0,
           totalFreedBytes: 0,
-          details: ["没有发现残留 brain 目录"],
+          details: [t().antigravity.noOrphanBrains],
         };
       }
 
@@ -692,9 +706,11 @@ export function createAntigravityCliManager(customRoot?: string): AgentManager {
       return {
         itemCount: brains.length,
         totalFreedBytes,
-        details: brains.map(
-          (r) =>
-            `已清理残留 brain/${r.id.slice(0, 8)} (${formatSize(r.sizeBytes)})`,
+        details: brains.map((r) =>
+          t().antigravity.cleanedOrphanBrain(
+            r.id.slice(0, 8),
+            formatSize(r.sizeBytes),
+          ),
         ),
       };
     },

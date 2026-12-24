@@ -3,6 +3,7 @@ import path from "node:path";
 import { deletePaths, getHomePath, normalizePath, pathExists } from "../fs.ts";
 import { isSqliteSupported } from "../sqlite-compat.ts";
 import { formatSize, parseSafeDate } from "../format.ts";
+import { t } from "../i18n.ts";
 import type {
   AgentManager,
   AgentProject,
@@ -27,7 +28,6 @@ import {
 } from "./antigravity-store.ts";
 
 const GLOBAL_PROJECT_ID = "__GLOBAL__";
-const GLOBAL_PROJECT_NAME = "(全局与未关联会话)";
 
 interface ProjectConfig {
   id: string;
@@ -111,7 +111,7 @@ function resolveProjectKey(
   if (isGlobal) {
     return {
       key: GLOBAL_PROJECT_ID,
-      name: GLOBAL_PROJECT_NAME,
+      name: t().antigravity.globalProjectName,
       rootPath: null,
       isVirtual: true,
     };
@@ -144,7 +144,7 @@ function formatConversationTitle(row: AntigravitySummaryRow): string {
   return (
     row.title?.trim() ||
     row.preview?.trim() ||
-    `会话 ${row.conversation_id.slice(0, 8)}`
+    t().common.sessionFallback(row.conversation_id.slice(0, 8))
   );
 }
 
@@ -217,13 +217,13 @@ export function createAntigravityManager(
               id: parentId,
               title: parentExists
                 ? titleByConversationId.get(parentId)
-                : `${parentId.slice(0, 8)} (已删除)`,
+                : t().common.deletedParent(parentId.slice(0, 8)),
               isOrphan: !parentExists,
             };
           } else {
             parent = {
               id: "",
-              title: "(已删除)",
+              title: t().common.deletedTag,
               isOrphan: true,
             };
           }
@@ -334,14 +334,14 @@ export function createAntigravityManager(
       if (!isSqliteSupported()) {
         return {
           ok: false,
-          reason: "当前运行环境缺少原生 SQLite 支持 (需要 Node 22.5+ 或 Bun)",
+          reason: t().common.sqliteUnavailable,
         };
       }
       if (!pathExists(rootPath)) {
-        return { ok: false, reason: `未找到 ${rootPath}` };
+        return { ok: false, reason: t().common.notFound(rootPath) };
       }
       if (!pathExists(store.dbPath)) {
-        return { ok: false, reason: `未找到 ${store.dbPath}` };
+        return { ok: false, reason: t().common.notFound(store.dbPath) };
       }
       return { ok: true };
     },
@@ -374,7 +374,7 @@ export function createAntigravityManager(
       if (cascade.descendantIds.length > 0) {
         warnings.push({
           severity: "warn",
-          message: `将同步级联删除 ${cascade.descendantIds.length} 个关联的子 Agent 会话`,
+          message: t().antigravity.cascadeWarning(cascade.descendantIds.length),
         });
       }
 
@@ -390,7 +390,9 @@ export function createAntigravityManager(
       const dbSnapshot = await store.loadSummarySnapshot();
       if (dbSnapshot.dbExists && !dbSnapshot.dbHealthy) {
         throw new Error(
-          `Antigravity 数据库不可读，已中止删除: ${dbSnapshot.dbError ?? "未知错误"}`,
+          t().antigravity.dbUnreadableAbort(
+            dbSnapshot.dbError ?? t().common.unknownError,
+          ),
         );
       }
 
@@ -419,12 +421,12 @@ export function createAntigravityManager(
       const details = cascade.selectedIds.map((id) => {
         const row = dbSnapshot.rowsById.get(id);
         const title = row ? formatConversationTitle(row) : id.slice(0, 8);
-        return `已删除 Antigravity 会话 ${title}`;
+        return t().antigravity.deletedSession(title);
       });
 
       if (cascade.descendantIds.length > 0) {
         details.push(
-          `已联动级联清理 ${cascade.descendantIds.length} 个子 Agent 会话`,
+          t().antigravity.cascadedCleaned(cascade.descendantIds.length),
         );
       }
 
@@ -448,8 +450,8 @@ export function createAntigravityManager(
         plans.push({
           scope: "global",
           id: "cleanOrphanBrains",
-          label: "清理残留 brain 目录",
-          description: `删除 brain 目录下在数据库中已无记录的 ${brains.length} 个残留目录`,
+          label: t().antigravity.cleanOrphanBrainsLabel,
+          description: t().antigravity.cleanOrphanBrainsDesc(brains.length),
           impact: { kind: "bytes", totalBytes },
           previewItems: brains.map((r) => ({
             id: r.id,
@@ -467,8 +469,8 @@ export function createAntigravityManager(
         plans.push({
           scope: "global",
           id: "cleanOrphanAnnotations",
-          label: "清理残留 annotations 文件",
-          description: `删除 annotations 目录下在数据库中已无记录的 ${annotations.length} 个孤儿 .pbtxt 文件`,
+          label: t().antigravity.cleanOrphanAnnotationsLabel,
+          description: t().antigravity.cleanOrphanAnnotationsDesc(annotations.length),
           impact: { kind: "bytes", totalBytes },
           previewItems: annotations.map((r) => ({
             id: r.id,
@@ -487,7 +489,7 @@ export function createAntigravityManager(
           itemCount: 0,
           totalFreedBytes: 0,
           details: [
-            `数据库不可读，已跳过维护清理${snapshot.dbSnapshot.dbError ? `: ${snapshot.dbSnapshot.dbError}` : ""}`,
+            t().antigravity.dbUnreadableSkipMaintenance(snapshot.dbSnapshot.dbError),
           ],
         };
       }
@@ -499,7 +501,7 @@ export function createAntigravityManager(
           return {
             itemCount: 0,
             totalFreedBytes: 0,
-            details: ["没有发现残留 annotations 文件"],
+            details: [t().antigravity.noOrphanAnnotations],
           };
         }
 
@@ -513,20 +515,23 @@ export function createAntigravityManager(
           itemCount: annotations.length,
           totalFreedBytes,
           details: [
-            `已清理 ${annotations.length} 个孤儿 annotations 文件 (${formatSize(totalFreedBytes)})`,
+            t().antigravity.cleanedOrphanAnnotations(
+              annotations.length,
+              formatSize(totalFreedBytes),
+            ),
           ],
         };
       }
 
       if (actionId !== "cleanOrphanBrains") {
-        throw new Error(`Antigravity 不支持动作: ${actionId}`);
+        throw new Error(t().antigravity.unsupportedAction("Antigravity", actionId));
       }
 
       if (brains.length === 0) {
         return {
           itemCount: 0,
           totalFreedBytes: 0,
-          details: ["没有发现残留 brain 目录"],
+          details: [t().antigravity.noOrphanBrains],
         };
       }
 
@@ -539,9 +544,11 @@ export function createAntigravityManager(
       return {
         itemCount: brains.length,
         totalFreedBytes,
-        details: brains.map(
-          (r) =>
-            `已清理残留 brain/${r.id.slice(0, 8)} (${formatSize(r.sizeBytes)})`,
+        details: brains.map((r) =>
+          t().antigravity.cleanedOrphanBrain(
+            r.id.slice(0, 8),
+            formatSize(r.sizeBytes),
+          ),
         ),
       };
     },

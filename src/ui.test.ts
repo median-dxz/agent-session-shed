@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { describe, test } from "node:test";
 import { stringWidth } from "./format.ts";
+import { t } from "./i18n.ts";
 import type { AgentProject, ConversationItem, DeletePlan } from "./types.ts";
 import {
   formatMaintenanceImpact,
@@ -86,19 +87,20 @@ describe("parseSelection", () => {
 
 describe("getConversationBadge", () => {
   test("maps orthogonal conversation fields to consistent display badges", () => {
+    const badges = t().ui.badges;
     assert.deepEqual(getConversationBadge(makeConversation()), {
-      label: "活跃",
+      label: badges.active,
       color: "green",
     });
     assert.deepEqual(
       getConversationBadge(makeConversation({ integrity: "missing-file" })),
-      { label: "文件缺失", color: "red" },
+      { label: badges.missingFile, color: "red" },
     );
     assert.deepEqual(
       getConversationBadge(
         makeConversation({ lineage: { hasLiveChildren: true } }),
       ),
-      { label: "子分支保护", color: "yellow" },
+      { label: badges.branchProtected, color: "yellow" },
     );
     assert.deepEqual(
       getConversationBadge(
@@ -107,29 +109,29 @@ describe("getConversationBadge", () => {
           lineage: { parent: { id: "p-1", isOrphan: true } },
         }),
       ),
-      { label: "孤儿子会话", color: "magenta" },
+      { label: badges.orphanSubagent, color: "magenta" },
     );
     assert.deepEqual(
       getConversationBadge(makeConversation({ lifecycle: "archived" })),
-      { label: "已归档", color: "yellow" },
+      { label: badges.archived, color: "yellow" },
     );
     assert.deepEqual(
       getConversationBadge(
         makeConversation({ lifecycle: "archived", origin: "subagent" }),
       ),
-      { label: "归档子会话", color: "yellow" },
+      { label: badges.archivedSubagent, color: "yellow" },
     );
     assert.deepEqual(
       getConversationBadge(makeConversation({ origin: "guardian" })),
-      { label: "Guardian", color: "cyan" },
+      { label: badges.guardian, color: "cyan" },
     );
     assert.deepEqual(
       getConversationBadge(makeConversation({ origin: "cli-exec" })),
-      { label: "CLI Exec", color: "blue" },
+      { label: badges.cliExec, color: "blue" },
     );
     assert.deepEqual(
       getConversationBadge(makeConversation({ origin: "subagent" })),
-      { label: "子会话", color: "cyan" },
+      { label: badges.subagent, color: "cyan" },
     );
   });
 });
@@ -137,7 +139,10 @@ describe("getConversationBadge", () => {
 describe("display formatting & alignment", () => {
   test("formatMaintenanceImpact formats bytes and counts", () => {
     assert.equal(formatMaintenanceImpact({ kind: "bytes", totalBytes: 2048 }), "2.0K");
-    assert.equal(formatMaintenanceImpact({ kind: "count", totalCount: 7 }), "7 条记录");
+    assert.equal(
+      formatMaintenanceImpact({ kind: "count", totalCount: 7 }),
+      t().ui.recordCount(7),
+    );
   });
 
   test("printConversations aligns index column cleanly for >= 100 items", () => {
@@ -183,8 +188,8 @@ describe("display formatting & alignment", () => {
       printConversationPreview(items, plan);
     });
     const output = lines.join("\n");
-    assert.ok(output.includes("级联子会话"));
-    assert.ok(output.includes("+3 个"));
+    assert.ok(output.includes(t().ui.cascadedRowPrefix.trim()));
+    assert.ok(output.includes(t().ui.cascadedSubagentsLabel(3)));
     assert.ok(output.includes("4.0K"));
     assert.ok(output.includes("包含子分支依赖"));
     assert.ok(output.includes("将降级为本地删除"));
@@ -199,7 +204,7 @@ describe("display formatting & alignment", () => {
       printMaintenancePreviewItems("清理残留 Annotations", items, 10);
     }).join("\n");
 
-    assert.ok(output.includes("... 以及另外 2 个条目"));
+    assert.ok(output.includes(t().ui.moreItems(2)));
     assert.ok(!output.includes("个目录"));
   });
 });

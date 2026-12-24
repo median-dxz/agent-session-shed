@@ -1,6 +1,7 @@
 import path from "node:path";
 import { formatFreedSpace } from "../../format.ts";
 import { getHomePath, getPathSize, pathExists } from "../../fs.ts";
+import { t } from "../../i18n.ts";
 import { isSqliteSupported } from "../../sqlite-compat.ts";
 import type {
   AgentManager,
@@ -38,67 +39,56 @@ interface ProjectBucket {
 
 interface ProjectMaintenanceRule {
   id: "cleanArchived" | "cleanGuardians" | "cleanMissingFiles" | "cleanOrphans";
-  label: string;
+  getLabel: () => string;
   describe: (projectCount: number, itemCount: number) => string;
   predicate: (record: CodexThreadRecord) => boolean;
   deletePhysicalRollouts: boolean;
   formatDetail: (count: number, freedBytes: number) => string;
 }
 
-const VIRTUAL_PROJECT_LABEL = "(全局或未知工作区)";
-
 const PROJECT_MAINTENANCE_RULES: readonly ProjectMaintenanceRule[] = [
   {
     id: "cleanArchived",
-    label: "清理归档会话",
+    getLabel: () => t().codex.rules.cleanArchived.label,
     describe: (projectCount, itemCount) =>
-      projectCount > 1
-        ? `在 ${projectCount} 个项目中清理 ${itemCount} 个已归档会话（自动跳过受分支保护会话）`
-        : `删除该项目下 ${itemCount} 个已归档会话（自动跳过受分支保护会话）`,
+      t().codex.rules.cleanArchived.describe(projectCount, itemCount),
     predicate: (r) => r.isArchived && !r.hasLiveChildren,
     deletePhysicalRollouts: true,
     formatDetail: (count, freed) =>
-      count > 0
-        ? `已清理 ${count} 个 Codex 归档会话，释放 ${formatFreedSpace(freed)}`
-        : "没有需要清理的 Codex 归档会话",
+      t().codex.rules.cleanArchived.detail(count, formatFreedSpace(freed)),
   },
   {
     id: "cleanGuardians",
-    label: "清理审阅会话",
+    getLabel: () => t().codex.rules.cleanGuardians.label,
     describe: (projectCount, itemCount) =>
-      projectCount > 1
-        ? `在 ${projectCount} 个项目中清理 ${itemCount} 个 Guardian review 审查会话（自动跳过受分支保护会话）`
-        : `删除该项目下由系统自动发起的 ${itemCount} 个 Guardian review 审查会话`,
+      t().codex.rules.cleanGuardians.describe(projectCount, itemCount),
     predicate: (r) => r.isGuardian && !r.hasLiveChildren,
     deletePhysicalRollouts: true,
     formatDetail: (count, freed) =>
-      `已清理 ${count} 个 Guardian 审阅会话，释放 ${formatFreedSpace(freed)}`,
+      t().codex.rules.cleanGuardians.detail(count, formatFreedSpace(freed)),
   },
   {
     id: "cleanMissingFiles",
-    label: "清理丢失记录",
+    getLabel: () => t().codex.rules.cleanMissingFiles.label,
     describe: (projectCount, itemCount) =>
-      projectCount > 1
-        ? `在 ${projectCount} 个项目中移除 ${itemCount} 条本地文件已不存在的失效记录及关联可视化残留`
-        : `移除数据库中本地文件已不存在的 ${itemCount} 条失效记录及关联可视化残留`,
+      t().codex.rules.cleanMissingFiles.describe(projectCount, itemCount),
     predicate: (r) => r.isMissingFile && !r.hasLiveChildren,
     deletePhysicalRollouts: false,
     formatDetail: (count, freed) =>
-      freed > 0
-        ? `已移除 ${count} 条丢失记录并清理关联可视化目录，释放 ${formatFreedSpace(freed)}`
-        : `已成功从 SQLite 数据库与索引中移除 ${count} 条丢失记录`,
+      t().codex.rules.cleanMissingFiles.detail(
+        count,
+        freed > 0 ? formatFreedSpace(freed) : null,
+      ),
   },
   {
     id: "cleanOrphans",
-    label: "清理孤儿会话",
+    getLabel: () => t().codex.rules.cleanOrphans.label,
     describe: (projectCount, itemCount) =>
-      projectCount > 1
-        ? `在 ${projectCount} 个项目中清理 ${itemCount} 个父节点已删除的断链子会话`
-        : `清理父节点已被删除的 ${itemCount} 个断链子会话`,
+      t().codex.rules.cleanOrphans.describe(projectCount, itemCount),
     predicate: (r) => Boolean(r.parent?.isOrphan) && !r.hasLiveChildren,
     deletePhysicalRollouts: true,
     formatDetail: (count, freed) =>
-      `已清理 ${count} 个孤儿子会话，释放 ${formatFreedSpace(freed)}`,
+      t().codex.rules.cleanOrphans.detail(count, formatFreedSpace(freed)),
   },
 ];
 
@@ -109,6 +99,7 @@ function makeImpact(totalBytes: number, totalCount: number): MaintenanceImpact {
 }
 
 function buildProjectBuckets(records: CodexThreadRecord[]): ProjectBucket[] {
+  const virtualLabel = t().codex.virtualProjectLabel;
   const byProject = new Map<string, CodexThreadRecord[]>();
   for (const record of records) {
     const list = byProject.get(record.projectId) ?? [];
@@ -120,7 +111,7 @@ function buildProjectBuckets(records: CodexThreadRecord[]): ProjectBucket[] {
   for (const [, projectRecords] of byProject.entries()) {
     const first = projectRecords[0];
     const baseName = first.isVirtualProject
-      ? VIRTUAL_PROJECT_LABEL
+      ? virtualLabel
       : path.basename(first.projectRootPath);
     const roots = baseNameRoots.get(baseName) ?? [];
     roots.push(first.projectRootPath);
@@ -131,7 +122,7 @@ function buildProjectBuckets(records: CodexThreadRecord[]): ProjectBucket[] {
     .map(([projectId, projectRecords]) => {
       const first = projectRecords[0];
       const baseName = first.isVirtualProject
-        ? VIRTUAL_PROJECT_LABEL
+        ? virtualLabel
         : path.basename(first.projectRootPath);
       const duplicates = baseNameRoots.get(baseName) ?? [];
       const name =
@@ -275,13 +266,13 @@ export function createCodexManager(
 
     async isAvailable() {
       if (!pathExists(rootPath)) {
-        return { ok: false, reason: "未找到 ~/.codex" };
+        return { ok: false, reason: t().codex.missingRoot };
       }
       const stateDb = store.getStateDbPath();
       if (stateDb && !isSqliteSupported()) {
         return {
           ok: false,
-          reason: "当前运行环境不支持 SQLite，无法安全管理 Codex state 数据库",
+          reason: t().codex.sqliteUnavailableForState,
         };
       }
       return { ok: true };
@@ -320,9 +311,9 @@ export function createCodexManager(
       if (branchProtectedCount > 0) {
         warnings.push({
           severity: "warn",
-          message: `选中的条目中包含 ${branchProtectedCount} 个受分支保护（存在存活子分支）的会话；Codex App Server 将拒绝删除被其他分支引用的对话，需要直接读写数据库解除分支依赖并清理。`,
+          message: t().codex.branchProtectedWarning(branchProtectedCount),
           requiresExplicitConfirm: true,
-          confirmPrompt: "确认通过数据库操作强制解除分支依赖并清理？(y/N): ",
+          confirmPrompt: t().codex.branchProtectedConfirm,
         });
       }
 
@@ -333,18 +324,18 @@ export function createCodexManager(
       if (rpcCandidates.length > 0 && !appServer.isAvailable()) {
         warnings.push({
           severity: "warn",
-          message:
-            "未检测到 codex 可执行文件（无法调用官方 App Server thread/delete 接口），将改用本地脱机清理（删除文件并执行 SQLite 数据库残留同步清理）。",
+          message: t().codex.missingCodexBinWarning,
           requiresExplicitConfirm: true,
-          confirmPrompt:
-            "是否改用本地脱机清理（删除文件并执行 SQLite 数据库残留同步清理）？(y/N): ",
+          confirmPrompt: t().codex.missingCodexBinConfirm,
         });
       }
 
       if (!snapshot.dbHealthy) {
         warnings.push({
           severity: "warn",
-          message: `Codex state 数据库读取异常（${snapshot.dbError ?? "未知原因"}），仅会清理本地文件与可读辅助库。`,
+          message: t().codex.stateDbUnhealthyWarning(
+            snapshot.dbError ?? t().common.unknownReason,
+          ),
         });
       }
 
@@ -405,7 +396,7 @@ export function createCodexManager(
         const rpcFailedSet = new Set(rpcResult.failedIds);
 
         if (rpcResult.error) {
-          details.push(`App Server 提示: ${rpcResult.error}`);
+          details.push(t().codex.appServerNotice(rpcResult.error));
         }
 
         for (const record of rpcCandidates) {
@@ -425,7 +416,7 @@ export function createCodexManager(
             );
             totalFreedBytes += rolloutFreed + visFreed;
 
-            details.push(`已通过 App Server 删除 ${record.title}`);
+            details.push(t().codex.deletedViaAppServer(record.title));
           } else if (rpcFailedSet.has(record.id) || !rpcSuccessSet.has(record.id)) {
             fallbackRecords.push(record);
           }
@@ -439,21 +430,21 @@ export function createCodexManager(
         deletedIds.add(record.id);
 
         const note = record.hasLiveChildren
-          ? " (已解除分支依赖并清理)"
+          ? t().codex.noteBranchUnlinked
           : record.isMissingFile
-            ? " (已清理数据库游标与关联残留)"
-            : " (脱机同步清理)";
-        details.push(`已本地清理 ${record.title}${note}`);
+            ? t().codex.noteMissingCursor
+            : t().codex.noteOfflineCleanup;
+        details.push(t().codex.deletedLocally(record.title, note));
       }
 
       if (deletedIds.size > 0) {
         const { errors } = await store.syncStorageAfterDeletion(deletedIds);
         if (errors.length > 0) {
           for (const err of errors) {
-            details.push(`数据库同步警告: ${err}`);
+            details.push(t().codex.dbSyncWarning(err));
           }
         } else {
-          details.push("已同步清理 SQLite 数据库关联记录与索引");
+          details.push(t().codex.dbSyncSuccess);
         }
         invalidateCache();
       }
@@ -494,7 +485,7 @@ export function createCodexManager(
         plans.push({
           scope: "project",
           id: rule.id,
-          label: rule.label,
+          label: rule.getLabel(),
           description: rule.describe(targets.length, totalCount),
           impact: makeImpact(totalBytes, totalCount),
           targets,
@@ -510,8 +501,10 @@ export function createCodexManager(
         plans.push({
           scope: "global",
           id: "cleanOrphanVisualizations",
-          label: "清理残留可视化目录",
-          description: `删除 ~/.codex/visualizations 下已无对应会话的 ${snapshot.orphanVisualizations.length} 个孤儿残留目录`,
+          label: t().codex.cleanOrphanVisLabel,
+          description: t().codex.cleanOrphanVisDesc(
+            snapshot.orphanVisualizations.length,
+          ),
           impact: makeImpact(
             totalVisBytes,
             snapshot.orphanVisualizations.length,
@@ -533,8 +526,11 @@ export function createCodexManager(
         plans.push({
           scope: "global",
           id: "cleanOrphanThreadData",
-          label: "清理残留数据库投影与日志",
-          description: `清理已删除会话在数据库中的 ${orphanDbSummary.orphanThreadCount} 个孤儿记录并压缩空间 [${dbList}]`,
+          label: t().codex.cleanOrphanDbLabel,
+          description: t().codex.cleanOrphanDbDesc(
+            orphanDbSummary.orphanThreadCount,
+            dbList,
+          ),
           impact: makeImpact(
             orphanDbSummary.estimatedReclaimableBytes,
             orphanDbSummary.orphanThreadCount,
@@ -558,7 +554,7 @@ export function createCodexManager(
           return {
             itemCount: 0,
             totalFreedBytes: 0,
-            details: ["没有发现需要清理的孤儿数据库记录"],
+            details: [t().codex.noOrphanDbRecords],
           };
         }
         return {
@@ -573,17 +569,14 @@ export function createCodexManager(
           return {
             itemCount: 0,
             totalFreedBytes: 0,
-            details: [
-              snapshot.dbError ??
-                "state 数据库不可读，已阻断孤儿可视化目录清理以防误删",
-            ],
+            details: [snapshot.dbError ?? t().codex.orphanVisBlockedDb],
           };
         }
         if (snapshot.liveIdsLower.size === 0) {
           return {
             itemCount: 0,
             totalFreedBytes: 0,
-            details: ["未发现任何存活会话，为防误删已阻断孤儿可视化目录清理"],
+            details: [t().codex.orphanVisBlockedNoLive],
           };
         }
 
@@ -591,7 +584,7 @@ export function createCodexManager(
           return {
             itemCount: 0,
             totalFreedBytes: 0,
-            details: ["没有发现残留可视化目录"],
+            details: [t().codex.noOrphanVis],
           };
         }
 
@@ -603,14 +596,17 @@ export function createCodexManager(
           itemCount: pathsToDelete.length,
           totalFreedBytes,
           details: [
-            `已清理 ${pathsToDelete.length} 个孤儿可视化目录，释放 ${formatFreedSpace(totalFreedBytes)}`,
+            t().codex.cleanedOrphanVis(
+              pathsToDelete.length,
+              formatFreedSpace(totalFreedBytes),
+            ),
           ],
         };
       }
 
       const rule = PROJECT_MAINTENANCE_RULES.find((r) => r.id === actionId);
       if (!rule) {
-        throw new Error(`Codex 不支持维护动作: ${actionId}`);
+        throw new Error(t().codex.unsupportedAction(actionId));
       }
 
       const projectFilter = projectIds ? new Set(projectIds) : null;
@@ -625,7 +621,7 @@ export function createCodexManager(
         return {
           itemCount: 0,
           totalFreedBytes: 0,
-          details: [`没有需要清理的${rule.label}条目`],
+          details: [t().codex.nothingForRule(rule.getLabel())],
         };
       }
 
@@ -647,7 +643,7 @@ export function createCodexManager(
 
       const details = [rule.formatDetail(targetIds.length, totalFreedBytes)];
       for (const err of errors) {
-        details.push(`数据库同步警告: ${err}`);
+        details.push(t().codex.dbSyncWarning(err));
       }
 
       return {

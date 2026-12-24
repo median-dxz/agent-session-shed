@@ -1,4 +1,5 @@
 import stringWidth from "string-width";
+import { getLocale, t } from "./i18n.ts";
 
 export { stringWidth };
 
@@ -35,9 +36,17 @@ export function parseSafeDate(value: unknown): Date | null {
   return null;
 }
 
+function formatIsoLocalDate(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
 export function formatDate(date: Date | null | undefined) {
-  if (!date || Number.isNaN(date.getTime())) return "未知时间";
-  return date.toLocaleString("zh-CN", { hour12: false });
+  if (!date || Number.isNaN(date.getTime())) return t().common.unknownTime;
+  if (getLocale() === "zh") {
+    return date.toLocaleString("zh-CN", { hour12: false });
+  }
+  return formatIsoLocalDate(date);
 }
 
 export function truncate(text: string, maxLength: number) {
@@ -91,7 +100,7 @@ export function cleanPreviewText(input: string) {
 }
 
 export function formatFreedSpace(bytes: number | null | undefined) {
-  if (bytes == null) return "未知";
+  if (bytes == null) return t().common.unknown;
   return formatSize(bytes);
 }
 

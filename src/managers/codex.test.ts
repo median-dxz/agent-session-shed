@@ -471,14 +471,20 @@ test("Codex manager handles scanning, routed deletes, branch protection, mainten
     idArchivedProtected,
   ]);
   assert.equal(localOnlyPlan.warnings.length, 1);
-  assert.ok(localOnlyPlan.warnings[0].message.includes("分支保护"));
+  assert.ok(
+    localOnlyPlan.warnings[0].message.includes("分支保护") ||
+      localOnlyPlan.warnings[0].message.includes("live child branches"),
+  );
   assert.equal(localOnlyPlan.warnings[0].requiresExplicitConfirm, true);
 
   // 选中普通活跃会话且无二进制时，应提示脱机降级确认
   const offlinePlan = await manager.planDelete(projects[0].id, [idActiveRpc]);
   assert.ok(
     offlinePlan.warnings.some(
-      (w) => w.requiresExplicitConfirm && w.message.includes("未检测到 codex"),
+      (w) =>
+        w.requiresExplicitConfirm &&
+        (w.message.includes("未检测到 codex") ||
+          w.message.includes("codex binary not found")),
     ),
   );
   appServerAvailable = true;
@@ -753,7 +759,9 @@ rl.on("line", (line) => {
   const timeoutRes = await timeoutServer.deleteThreads(["id-1", "id-2", "id-3"]);
   assert.deepEqual(timeoutRes.deletedIds, ["id-1"]);
   assert.deepEqual(timeoutRes.failedIds, ["id-2", "id-3"]);
-  assert.ok(timeoutRes.error?.includes("超时"));
+  assert.ok(
+    timeoutRes.error?.includes("超时") || timeoutRes.error?.includes("timed out"),
+  );
 
   // 3. 进程中途崩溃：立刻结束不干等 5s 超时，保留 id-1，附带 stderr 摘要
   process.env.MOCK_CODEX_MODE = "crash-second";
@@ -768,6 +776,8 @@ rl.on("line", (line) => {
   assert.deepEqual(crashRes.deletedIds, ["id-1"]);
   assert.deepEqual(crashRes.failedIds, ["id-2", "id-3"]);
   assert.ok(
-    crashRes.error?.includes("提前退出") || crashRes.error?.includes("stderr"),
+    crashRes.error?.includes("提前退出") ||
+      crashRes.error?.includes("exited early") ||
+      crashRes.error?.includes("stderr"),
   );
 });

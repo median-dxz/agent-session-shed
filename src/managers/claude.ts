@@ -9,6 +9,7 @@ import {
   pathExists,
 } from "../fs.ts";
 import { cleanPreviewText, parseSafeDate } from "../format.ts";
+import { t } from "../i18n.ts";
 import type {
   AgentManager,
   AgentProject,
@@ -18,8 +19,6 @@ import type {
   ListProjectsOptions,
   MaintenancePlan,
 } from "../types.ts";
-
-const FALLBACK_PREVIEW = "(无法提取首条真实用户消息)";
 
 function getSessionIdFromFileName(fileName: string) {
   return fileName.endsWith(".jsonl") ? fileName.slice(0, -6) : fileName;
@@ -72,7 +71,7 @@ export function extractClaudePreview(jsonlPath: string): string {
   try {
     fd = fs.openSync(jsonlPath, "r");
   } catch {
-    return FALLBACK_PREVIEW;
+    return t().claude.fallbackPreview;
   }
 
   const buffer = Buffer.allocUnsafe(CHUNK_SIZE);
@@ -109,7 +108,7 @@ export function extractClaudePreview(jsonlPath: string): string {
     fs.closeSync(fd);
   }
 
-  return FALLBACK_PREVIEW;
+  return t().claude.fallbackPreview;
 }
 
 function listClaudeSessionIds(projectDir: string): string[] {
@@ -194,7 +193,7 @@ export function createClaudeManager(customRoot?: string): AgentManager {
     async isAvailable() {
       return pathExists(rootPath)
         ? { ok: true }
-        : { ok: false, reason: `未找到 ${rootPath}` };
+        : { ok: false, reason: t().common.notFound(rootPath) };
     },
     async listProjects(_options?: ListProjectsOptions): Promise<AgentProject[]> {
       return listProjectDirs()
@@ -274,14 +273,14 @@ export function createClaudeManager(customRoot?: string): AgentManager {
       return {
         itemCount: uniqueIds.length,
         totalFreedBytes,
-        details: uniqueIds.map((id) => `已删除 Claude 会话 ${id.slice(0, 8)}`),
+        details: uniqueIds.map((id) => t().claude.deletedSession(id.slice(0, 8))),
       };
     },
     async listMaintenancePlans(): Promise<MaintenancePlan[]> {
       return [];
     },
     async runMaintenancePlan(): Promise<CleanupResult> {
-      throw new Error("Claude 暂无额外维护动作");
+      throw new Error(t().claude.noMaintenance);
     },
   };
 }

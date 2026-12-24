@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { getHomePath, pathExists } from "../../fs.ts";
+import { t } from "../../i18n.ts";
 
 export interface CodexAppServerDeleteResult {
   deletedIds: string[];
@@ -143,7 +144,9 @@ export async function deleteViaCodexAppServer(
     return {
       deletedIds: [],
       failedIds: [...threadIds],
-      error: `无法启动 Codex App Server: ${err instanceof Error ? err.message : String(err)}`,
+      error: t().codex.appServer.launchFailed(
+        err instanceof Error ? err.message : String(err),
+      ),
     };
   }
 
@@ -237,28 +240,24 @@ export async function deleteViaCodexAppServer(
   child.on("error", (err) => {
     processEnded = true;
     failAllPending(
-      new Error(formatWithStderr(`Codex App Server 进程错误: ${err.message}`)),
+      new Error(formatWithStderr(t().codex.appServer.processError(err.message))),
     );
   });
 
   child.stdin.on("error", (err) => {
     failAllPending(
-      new Error(formatWithStderr(`Codex App Server stdin 错误: ${err.message}`)),
+      new Error(formatWithStderr(t().codex.appServer.stdinError(err.message))),
     );
   });
 
   const handleProcessExit = (code: number | null, signal: NodeJS.Signals | null) => {
     processEnded = true;
     if (pending.size > 0) {
-      const reason =
+      const msg =
         signal != null
-          ? `信号 ${signal}`
-          : `退出码 ${code ?? "unknown"}`;
-      failAllPending(
-        new Error(
-          formatWithStderr(`Codex App Server 提前退出 (${reason})`),
-        ),
-      );
+          ? t().codex.appServer.exitedEarlySignal(signal)
+          : t().codex.appServer.exitedEarlyCode(code ?? "unknown");
+      failAllPending(new Error(formatWithStderr(msg)));
     }
   };
 
@@ -273,7 +272,7 @@ export async function deleteViaCodexAppServer(
       }
       if (processEnded) {
         reject(
-          new Error(formatWithStderr("Codex App Server 进程已结束")),
+          new Error(formatWithStderr(t().codex.appServer.processEnded)),
         );
         return;
       }
@@ -284,7 +283,7 @@ export async function deleteViaCodexAppServer(
         reject(
           new Error(
             formatWithStderr(
-              `Codex App Server 请求超时 (${requestTimeoutMs}ms): ${method}`,
+              t().codex.appServer.timeout(requestTimeoutMs, method),
             ),
           ),
         );
@@ -300,7 +299,9 @@ export async function deleteViaCodexAppServer(
         reject(
           new Error(
             formatWithStderr(
-              `向 Codex App Server 写入请求失败: ${err instanceof Error ? err.message : String(err)}`,
+              t().codex.appServer.writeFailed(
+                err instanceof Error ? err.message : String(err),
+              ),
             ),
           ),
         );
@@ -317,7 +318,9 @@ export async function deleteViaCodexAppServer(
 
     if (initRes?.error) {
       throw new Error(
-        formatWithStderr(`初始化失败: ${JSON.stringify(initRes.error)}`),
+        formatWithStderr(
+          t().codex.appServer.initFailed(JSON.stringify(initRes.error)),
+        ),
       );
     }
 
@@ -386,7 +389,7 @@ export function createCodexAppServer(
         return {
           deletedIds: [],
           failedIds: [...ids],
-          error: "未找到 codex 可执行文件",
+          error: t().codex.appServer.binNotFound,
         };
       }
       return deleteViaCodexAppServer(bin, ids, requestTimeoutMs);

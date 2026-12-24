@@ -12,6 +12,7 @@ import {
   writeJsonLines,
 } from "../../fs.ts";
 import { parseSafeDate } from "../../format.ts";
+import { t } from "../../i18n.ts";
 import {
   isSqliteSupported,
   openSqlite,
@@ -548,7 +549,7 @@ export class CodexStore {
     if (!isSqliteSupported()) {
       return {
         dbHealthy: false,
-        dbError: "当前运行环境不支持 SQLite，无法读取 Codex state 数据库",
+        dbError: t().codex.sqliteReadError,
         threads,
         parentToChildren,
         childToParent,
@@ -561,7 +562,10 @@ export class CodexStore {
     } catch (err) {
       return {
         dbHealthy: false,
-        dbError: `无法打开 Codex state 数据库 (${path.basename(dbPath)}): ${err instanceof Error ? err.message : String(err)}`,
+        dbError: t().codex.stateDbOpenFailed(
+          path.basename(dbPath),
+          err instanceof Error ? err.message : String(err),
+        ),
         threads,
         parentToChildren,
         childToParent,
@@ -573,7 +577,7 @@ export class CodexStore {
       if (!existingTables.has("threads")) {
         return {
           dbHealthy: false,
-          dbError: `Codex state 数据库 (${path.basename(dbPath)}) 缺少 threads 表`,
+          dbError: t().codex.stateDbMissingThreads(path.basename(dbPath)),
           threads,
           parentToChildren,
           childToParent,
@@ -600,7 +604,7 @@ export class CodexStore {
       if (!availableCols.has("id")) {
         return {
           dbHealthy: false,
-          dbError: `Codex state 数据库 (${path.basename(dbPath)}) 的 threads 表缺少 id 列`,
+          dbError: t().codex.stateDbMissingIdCol(path.basename(dbPath)),
           threads,
           parentToChildren,
           childToParent,
@@ -640,7 +644,10 @@ export class CodexStore {
     } catch (err) {
       return {
         dbHealthy: false,
-        dbError: `读取 Codex state 数据库 (${path.basename(dbPath)}) 失败: ${err instanceof Error ? err.message : String(err)}`,
+        dbError: t().codex.stateDbReadFailed(
+          path.basename(dbPath),
+          err instanceof Error ? err.message : String(err),
+        ),
         threads: new Map(),
         parentToChildren: new Map(),
         childToParent: new Map(),
@@ -813,9 +820,11 @@ export class CodexStore {
       if (!fileInfo) continue;
 
       const dbTitle = dbRow?.title?.trim() ?? "";
+      const shortId = id.slice(0, 8);
       const hasRealDbTitle =
         Boolean(dbTitle) &&
-        dbTitle !== `会话 ${id.slice(0, 8)}` &&
+        dbTitle !== `会话 ${shortId}` &&
+        dbTitle !== `Session ${shortId}` &&
         dbTitle.toLowerCase() !== lowerId;
       const needsFileMeta =
         !dbRow?.cwd ||
@@ -872,7 +881,7 @@ export class CodexStore {
         parent = {
           id: allIdsByLower.get(parentLower) ?? parentIdRaw,
           title: isParentMissing
-            ? `${parentIdRaw.slice(0, 8)} (已删除)`
+            ? t().common.deletedParent(parentIdRaw.slice(0, 8))
             : parentTitle,
           isOrphan: isParentMissing,
         };
@@ -898,24 +907,26 @@ export class CodexStore {
 
       let rawTitle =
         dbRow?.title?.trim() || indexItem?.thread_name?.trim() || "";
+      const shortId = id.slice(0, 8);
       const isPlaceholderTitle =
         !rawTitle ||
-        rawTitle === `会话 ${id.slice(0, 8)}` ||
+        rawTitle === `会话 ${shortId}` ||
+        rawTitle === `Session ${shortId}` ||
         rawTitle.toLowerCase() === lowerId;
 
       if (isPlaceholderTitle) {
         if (isGuardian) {
-          rawTitle = `Guardian Review (${id.slice(0, 8)})`;
+          rawTitle = `Guardian Review (${shortId})`;
         } else if (isExec) {
           rawTitle = fileMeta?.firstUserPrompt
             ? `CLI Exec: ${fileMeta.firstUserPrompt}`
-            : `CLI Exec (${id.slice(0, 8)})`;
+            : `CLI Exec (${shortId})`;
         } else if (fileMeta?.firstUserPrompt) {
           rawTitle = fileMeta.firstUserPrompt;
         } else if (isMissingFile) {
-          rawTitle = `[缺失文件] ${id.slice(0, 8)}`;
+          rawTitle = t().codex.missingFileTitle(shortId);
         } else {
-          rawTitle = `会话 ${id.slice(0, 8)}`;
+          rawTitle = t().common.sessionFallback(shortId);
         }
       }
 
@@ -1015,7 +1026,10 @@ export class CodexStore {
           db = await openSqlite(dbPath, { readonly: false });
         } catch (err) {
           errors.push(
-            `${path.basename(dbPath)} 打开失败: ${err instanceof Error ? err.message : String(err)}`,
+            t().codex.dbOpenFailed(
+              path.basename(dbPath),
+              err instanceof Error ? err.message : String(err),
+            ),
           );
           continue;
         }
@@ -1058,7 +1072,10 @@ export class CodexStore {
             // ignore
           }
           errors.push(
-            `${path.basename(dbPath)} 清理失败: ${err instanceof Error ? err.message : String(err)}`,
+            t().codex.dbCleanFailed(
+              path.basename(dbPath),
+              err instanceof Error ? err.message : String(err),
+            ),
           );
         } finally {
           db.close();
@@ -1078,8 +1095,7 @@ export class CodexStore {
         orphanThreadCount: 0,
         estimatedReclaimableBytes: 0,
         affectedDbs: [],
-        blockedReason:
-          snapshot.dbError ?? "state 数据库不可读，已阻断孤儿数据检测",
+        blockedReason: snapshot.dbError ?? t().codex.orphanInspectBlockedDb,
       };
     }
 
@@ -1088,7 +1104,7 @@ export class CodexStore {
         orphanThreadCount: 0,
         estimatedReclaimableBytes: 0,
         affectedDbs: [],
-        blockedReason: "未发现任何存活会话，为防误删已跳过孤儿数据检测",
+        blockedReason: t().codex.orphanInspectBlockedNoLive,
       };
     }
 
@@ -1097,7 +1113,7 @@ export class CodexStore {
         orphanThreadCount: 0,
         estimatedReclaimableBytes: 0,
         affectedDbs: [],
-        blockedReason: "当前运行环境不支持 SQLite",
+        blockedReason: t().codex.orphanInspectBlockedSqlite,
       };
     }
 
@@ -1174,8 +1190,7 @@ export class CodexStore {
     snapshot: Pick<CodexScanSnapshot, "dbHealthy" | "dbError" | "liveIdsLower">,
   ): Promise<OrphanThreadDataCleanupResult> {
     if (!snapshot.dbHealthy) {
-      const reason =
-        snapshot.dbError ?? "state 数据库不可读，已阻断孤儿数据库清理以防误删";
+      const reason = snapshot.dbError ?? t().codex.orphanCleanBlockedDb;
       return {
         deletedRows: 0,
         totalFreedBytes: 0,
@@ -1185,7 +1200,7 @@ export class CodexStore {
     }
 
     if (snapshot.liveIdsLower.size === 0) {
-      const reason = "未发现任何存活会话，为防止清空有效历史已阻断孤儿数据库清理";
+      const reason = t().codex.orphanCleanBlockedNoLive;
       return {
         deletedRows: 0,
         totalFreedBytes: 0,
@@ -1195,7 +1210,7 @@ export class CodexStore {
     }
 
     if (!isSqliteSupported()) {
-      const reason = "当前运行环境不支持 SQLite，无法执行孤儿数据库清理";
+      const reason = t().codex.orphanCleanBlockedSqlite;
       return {
         deletedRows: 0,
         totalFreedBytes: 0,
@@ -1225,7 +1240,10 @@ export class CodexStore {
       try {
         db = await openSqlite(dbPath, { readonly: false });
       } catch (err) {
-        const msg = `${label}: 打开失败 (${err instanceof Error ? err.message : String(err)})`;
+        const msg = t().codex.dbOpenFailed(
+          label,
+          err instanceof Error ? err.message : String(err),
+        );
         errors.push(msg);
         details.push(msg);
         continue;
@@ -1276,7 +1294,10 @@ export class CodexStore {
         } catch {
           // ignore
         }
-        const msg = `${label}: 清理失败 (${err instanceof Error ? err.message : String(err)})`;
+        const msg = t().codex.dbCleanFailed(
+          label,
+          err instanceof Error ? err.message : String(err),
+        );
         errors.push(msg);
         details.push(msg);
         continue;
@@ -1289,7 +1310,7 @@ export class CodexStore {
         const afterSize = getSqliteTotalSize(dbPath);
         const freed = Math.max(0, beforeSize - afterSize);
         totalFreedBytes += freed;
-        details.push(`${label}: 清理 ${dbDeleted} 行孤儿记录`);
+        details.push(t().codex.dbCleanedRows(label, dbDeleted));
       }
     }
 

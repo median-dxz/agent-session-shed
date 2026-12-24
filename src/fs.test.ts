@@ -33,21 +33,22 @@ test("assertPathAllowed rejects allowed root itself and prefix-colliding sibling
   });
 
   // 严格拒绝根目录自身及其规范化等价路径
-  assert.throws(() => assertPathAllowed(allowedRoot, [allowedRoot]), /拒绝删除未授权路径/);
+  const unauthRe = /拒绝删除未授权路径|Refused to delete unauthorized path/;
+  assert.throws(() => assertPathAllowed(allowedRoot, [allowedRoot]), unauthRe);
   assert.throws(
     () => assertPathAllowed(path.join(allowedRoot, "sub", ".."), [allowedRoot]),
-    /拒绝删除未授权路径/,
+    unauthRe,
   );
 
   // 拒绝前缀相似的兄弟目录与父目录
   assert.throws(
     () => assertPathAllowed(path.join(siblingRoot, "other.txt"), [allowedRoot]),
-    /拒绝删除未授权路径/,
+    unauthRe,
   );
-  assert.throws(() => assertPathAllowed(sandbox, [allowedRoot]), /拒绝删除未授权路径/);
+  assert.throws(() => assertPathAllowed(sandbox, [allowedRoot]), unauthRe);
 
   // 拒绝通过 deletePaths 删除白名单根目录自身，确保目录完好无损
-  assert.throws(() => deletePaths([allowedRoot], [allowedRoot]), /拒绝删除未授权路径/);
+  assert.throws(() => deletePaths([allowedRoot], [allowedRoot]), unauthRe);
   assert.equal(fs.existsSync(allowedRoot), true);
   assert.equal(fs.existsSync(childFile), true);
 
@@ -77,14 +78,15 @@ test("assertPathAllowed blocks symlinks escaping allowed root via realpath", (t)
   const linkType = process.platform === "win32" ? "junction" : "dir";
   fs.symlinkSync(outsideDir, linkInAllowed, linkType);
 
-  assert.throws(() => assertPathAllowed(linkInAllowed, [allowedRoot]), /拒绝删除未授权路径/);
+  const unauthRe = /拒绝删除未授权路径|Refused to delete unauthorized path/;
+  assert.throws(() => assertPathAllowed(linkInAllowed, [allowedRoot]), unauthRe);
   assert.throws(
     () => assertPathAllowed(path.join(linkInAllowed, "secret.txt"), [allowedRoot]),
-    /拒绝删除未授权路径/,
+    unauthRe,
   );
   assert.throws(
     () => assertPathAllowed(path.join(linkInAllowed, "nonexistent.txt"), [allowedRoot]),
-    /拒绝删除未授权路径/,
+    unauthRe,
   );
 });
 
@@ -147,7 +149,7 @@ test("deletePaths reports accurate freed bytes and throws on partial deletion fa
 
   assert.throws(
     () => deletePaths([removableFile, lockedDir], [allowedRoot]),
-    /部分路径删除失败（已释放 5 字节，失败 1 项）/,
+    /部分路径删除失败（已释放 5 字节，失败 1 项）|Partial deletion failed \(freed 5 bytes, 1 failed\)/,
   );
 
   assert.equal(fs.existsSync(removableFile), false);
@@ -240,6 +242,6 @@ test("runCommand executes Windows .cmd paths with spaces and ampersands without 
 
   await assert.rejects(
     () => runCommand(cmdFile, ["bad\narg"]),
-    /命令参数包含非法控制字符/,
+    /命令参数包含非法控制字符|Command argument contains invalid control characters/,
   );
 });

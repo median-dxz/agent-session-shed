@@ -10,6 +10,7 @@ import {
   stringWidth,
   truncateVisual,
 } from "./format.ts";
+import { t } from "./i18n.ts";
 import type {
   AgentManager,
   AgentProject,
@@ -60,7 +61,7 @@ export class AgentCliInterruptedError extends Error {
 
 export function formatMaintenanceImpact(impact: MaintenanceImpact): string {
   if (impact.kind === "count") {
-    return `${impact.totalCount} 条记录`;
+    return t().ui.recordCount(impact.totalCount);
   }
   return formatFreedSpace(impact.totalBytes);
 }
@@ -111,28 +112,29 @@ export async function selectManager(managers: ManagerSelection[]) {
   let selectedIndex = 0;
 
   const render = () => {
+    const msg = t();
     clearScreen();
-    console.log(`${colors.bold(colors.cyan("多 Agent 会话管理器"))}\n`);
+    console.log(`${colors.bold(colors.cyan(msg.ui.appTitle))}\n`);
 
     managers.forEach(({ manager, availability }, index) => {
       const pointer = index === selectedIndex ? colors.cyan("❯") : " ";
       const status = availability.ok
-        ? colors.green("可用")
-        : colors.red(`不可用: ${availability.reason ?? "未知原因"}`);
+        ? colors.green(msg.ui.available)
+        : colors.red(
+            msg.ui.unavailable(availability.reason ?? msg.common.unknownReason),
+          );
       const label =
         index === selectedIndex
           ? colors.bold(colors.bgCyan(colors.black(` ${manager.label} `)))
           : colors.bold(manager.label);
 
       console.log(`${pointer} ${label}`);
-      console.log(`    状态: ${status}`);
-      console.log(`    根目录: ${colors.gray(manager.rootPath)}`);
+      console.log(`    ${msg.ui.statusLabel}: ${status}`);
+      console.log(`    ${msg.ui.rootLabel}: ${colors.gray(manager.rootPath)}`);
       console.log("");
     });
 
-    console.log(
-      `${colors.gray("Tab/Shift+Tab 切换，Enter 进入，Ctrl+O 打开，q 退出")}`,
-    );
+    console.log(`${colors.gray(msg.ui.selectManagerHint)}`);
   };
 
   render();
@@ -374,6 +376,7 @@ export function printTable<T>(items: T[], options: TableOptions<T>) {
 }
 
 export function printProjects(manager: AgentManager, projects: AgentProject[]) {
+  const msg = t();
   const indexDigits = Math.max(2, String(projects.length).length);
 
   const columns: TableColumn<AgentProject>[] = [
@@ -385,8 +388,8 @@ export function printProjects(manager: AgentManager, projects: AgentProject[]) {
       align: "right",
       render: (p) =>
         p.conversationCount == null
-          ? colors.gray("未知条目")
-          : `${String(p.conversationCount).padStart(4)} 个条目`,
+          ? colors.gray(msg.ui.unknownItemCount)
+          : msg.ui.itemCount(p.conversationCount),
     },
     {
       align: "right",
@@ -394,54 +397,60 @@ export function printProjects(manager: AgentManager, projects: AgentProject[]) {
     },
     {
       render: (p) =>
-        colors.gray(p.isVirtual || !p.rootPath ? "(虚拟分组)" : p.rootPath),
+        colors.gray(p.isVirtual || !p.rootPath ? msg.ui.virtualGroup : p.rootPath),
     },
   ];
 
   printTable(projects, {
     clear: false,
-    title: `${colors.bold(colors.cyan(manager.label))} ${colors.bold("项目列表")}`,
+    title: `${colors.bold(colors.cyan(manager.label))} ${colors.bold(msg.ui.projectsHeading)}`,
     columns,
   });
 }
 
 export function getConversationBadge(item: ConversationItem): ConversationBadge {
+  const badges = t().ui.badges;
   if (item.integrity === "missing-file") {
-    return { label: "文件缺失", color: "red" };
+    return { label: badges.missingFile, color: "red" };
   }
   if (item.lineage?.hasLiveChildren) {
-    return { label: "子分支保护", color: "yellow" };
+    return { label: badges.branchProtected, color: "yellow" };
   }
   if (item.lineage?.parent?.isOrphan) {
-    return { label: "孤儿子会话", color: "magenta" };
+    return { label: badges.orphanSubagent, color: "magenta" };
   }
   if (item.lifecycle === "archived") {
     return {
-      label: item.origin === "subagent" ? "归档子会话" : "已归档",
+      label:
+        item.origin === "subagent" ? badges.archivedSubagent : badges.archived,
       color: "yellow",
     };
   }
   if (item.origin === "guardian") {
-    return { label: "Guardian", color: "cyan" };
+    return { label: badges.guardian, color: "cyan" };
   }
   if (item.origin === "cli-exec") {
-    return { label: "CLI Exec", color: "blue" };
+    return { label: badges.cliExec, color: "blue" };
   }
   if (item.origin === "subagent") {
-    return { label: "子会话", color: "cyan" };
+    return { label: badges.subagent, color: "cyan" };
   }
-  return { label: "活跃", color: "green" };
+  return { label: badges.active, color: "green" };
 }
 
 export const DEFAULT_PARENT_COLUMN: ConversationColumn = {
   key: "parent",
-  header: "父会话",
+  get header() {
+    return t().ui.columns.parent;
+  },
   width: 18,
   render: (item) => {
     const parent = item.lineage?.parent;
     if (!parent) return colors.gray(centerVisual("-", 18));
     const titleText = parent.title || parent.id.slice(0, 8);
-    const text = parent.isOrphan ? `${parent.id.slice(0, 8)} (已删除)` : titleText;
+    const text = parent.isOrphan
+      ? t().common.deletedParent(parent.id.slice(0, 8))
+      : titleText;
     const truncated = padEndVisual(truncateVisual(text, 18), 18);
     return parent.isOrphan ? tint("magenta", truncated) : tint("gray", truncated);
   },
@@ -452,6 +461,7 @@ export function printConversations(
   items: ConversationItem[],
   extraColumns?: ConversationColumn[],
 ) {
+  const msg = t();
   const activeExtraColumns =
     extraColumns ??
     (items.some((item) => item.lineage?.parent) ? [DEFAULT_PARENT_COLUMN] : []);
@@ -469,13 +479,13 @@ export function printConversations(
 
   const columns: TableColumn<ConversationItem>[] = [
     {
-      header: "  序号",
+      header: msg.ui.columns.index,
       width: indexColWidth,
       render: (_, index) =>
         `  ${tint("cyan", `[${String(index + 1).padStart(indexDigits)}]`)}`,
     },
     {
-      header: "状态",
+      header: msg.ui.columns.status,
       width: statusWidth,
       render: (item) => {
         const badge = getConversationBadge(item);
@@ -483,18 +493,18 @@ export function printConversations(
       },
     },
     {
-      header: "更新时间",
+      header: msg.ui.columns.updated,
       width: 19,
       render: (item) => colors.gray(padEndVisual(formatDate(item.updatedAt), 19)),
     },
     {
-      header: "  大小",
+      header: msg.ui.columns.size,
       width: 6,
       align: "right",
       render: (item) => tint("yellow", formatSize(item.sizeBytes).padStart(6)),
     },
     {
-      header: "会话标题 / 预览",
+      header: msg.ui.columns.titlePreview,
       width: titleWidth,
       render: (item) => padPreview(item.preview || item.title, titleWidth),
     },
@@ -509,20 +519,21 @@ export function printConversations(
 
   printTable(items, {
     clear: true,
-    title: `${colors.bold(colors.cyan("项目"))}: ${colors.bold(project.name)}`,
-    subtitle: colors.gray(`(共 ${items.length} 个条目)`),
+    title: `${colors.bold(colors.cyan(msg.ui.projectLabel))}: ${colors.bold(project.name)}`,
+    subtitle: colors.gray(msg.ui.totalItems(items.length)),
     minWidth: 96,
     columns,
   });
 }
 
 export function printEmptyProject(project: AgentProject) {
+  const msg = t();
   clearScreen();
   console.log(
-    `\n${colors.bold(colors.cyan("项目"))}: ${colors.bold(project.name)}  ${colors.gray("(共 0 个条目)")}`,
+    `\n${colors.bold(colors.cyan(msg.ui.projectLabel))}: ${colors.bold(project.name)}  ${colors.gray(msg.ui.totalItems(0))}`,
   );
   printDivider();
-  console.log(`  ${colors.gray("当前没有可管理条目")}`);
+  console.log(`  ${colors.gray(msg.ui.emptyProject)}`);
   printDivider();
 }
 
@@ -530,8 +541,9 @@ export function printConversationPreview(
   items: ConversationItem[],
   plan: DeletePlan,
 ) {
+  const msg = t();
   clearScreen();
-  console.log("\n将删除以下条目:");
+  console.log(`\n${msg.ui.deletePreviewHeading}`);
   const indexDigits = Math.max(1, String(items.length).length);
 
   items.forEach((item, index) => {
@@ -541,9 +553,9 @@ export function printConversationPreview(
     let parentNote = "";
     if (parent) {
       const parentTitle = parent.isOrphan
-        ? `${parent.id.slice(0, 8)} (已删除)`
+        ? msg.common.deletedParent(parent.id.slice(0, 8))
         : parent.title || parent.id.slice(0, 8);
-      parentNote = ` ${colors.gray(`(父会话: ${parentTitle})`)}`;
+      parentNote = ` ${colors.gray(msg.ui.parentNote(parentTitle))}`;
     }
     const displayText = truncateVisual(item.title || item.preview || item.id, 70);
     console.log(
@@ -552,12 +564,14 @@ export function printConversationPreview(
   });
 
   printDivider();
-  console.log(`  选中条目:     ${plan.selectedIds.length} 个`);
+  console.log(msg.ui.selectedItemsLabel(plan.selectedIds.length));
   if (plan.cascadeCount > 0) {
-    console.log(`  级联子会话:   ${tint("yellow", `+${plan.cascadeCount} 个`)}`);
+    console.log(
+      `${msg.ui.cascadedRowPrefix}${tint("yellow", msg.ui.cascadedSubagentsLabel(plan.cascadeCount))}`,
+    );
   }
   console.log(
-    `  预计释放空间: ${tint("yellow", formatFreedSpace(plan.estimatedFreedBytes))}`,
+    `${msg.ui.estimatedSpacePrefix}${tint("yellow", formatFreedSpace(plan.estimatedFreedBytes))}`,
   );
 
   if (plan.warnings.length > 0) {
@@ -577,9 +591,10 @@ export function printMaintenanceMenu(
   manager: AgentManager,
   plans: MaintenancePlan[],
 ) {
+  const msg = t();
   clearScreen();
   console.log(
-    `\n${colors.bold(colors.cyan(manager.label))} ${colors.bold("快捷清理动作列表")}`,
+    `\n${colors.bold(colors.cyan(manager.label))} ${colors.bold(msg.ui.maintenanceMenuHeading)}`,
   );
   printDivider();
 
@@ -611,7 +626,8 @@ export function printMaintenancePreviewItems(
   items: MaintenanceItemDetail[],
   maxShow = 10,
 ) {
-  console.log(`\n${colors.bold(colors.cyan(title))} — 将清理以下 ${items.length} 个条目:`);
+  const msg = t();
+  console.log(`\n${colors.bold(colors.cyan(msg.ui.maintenancePreviewHeading(title, items.length)))}`);
   printDivider();
   const showCount = Math.min(items.length, maxShow);
   const indexDigits = Math.max(1, String(showCount).length);
@@ -624,7 +640,7 @@ export function printMaintenancePreviewItems(
   }
   if (items.length > showCount) {
     console.log(
-      `  ${colors.gray(`... 以及另外 ${items.length - showCount} 个条目`)}`,
+      `  ${colors.gray(msg.ui.moreItems(items.length - showCount))}`,
     );
   }
   printDivider();
@@ -663,10 +679,11 @@ export function printBatchMaintenanceSummary(
   projectCount: number,
   impactText: string,
 ) {
+  const msg = t();
   clearScreen();
-  console.log(`\n${colors.bold(colors.cyan(`批量 ${label}`))}`);
+  console.log(`\n${colors.bold(colors.cyan(msg.ui.batchHeading(label)))}`);
   printDivider();
-  console.log(`  选定项目数: ${projectCount} 个`);
-  console.log(`  预计处理:   ${impactText}`);
+  console.log(msg.ui.selectedProjects(projectCount));
+  console.log(msg.ui.estimatedImpact(impactText));
   printDivider();
 }

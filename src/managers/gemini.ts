@@ -10,6 +10,7 @@ import {
   runCommand,
 } from "../fs.ts";
 import { parseRelativeTime, truncate } from "../format.ts";
+import { t } from "../i18n.ts";
 import type {
   AgentManager,
   AgentProject,
@@ -130,7 +131,7 @@ function parseGeminiSessions(output: string): GeminiSessionRecord[] {
       if (!match) return [];
 
       const index = Number.parseInt(match[1], 10);
-      const title = match[2].trim() || "(无标题会话)";
+      const title = match[2].trim() || t().gemini.untitledSession;
       const updatedAt = parseRelativeTime(match[3]);
       const sessionId = match[4];
 
@@ -198,7 +199,7 @@ export function createGeminiManager(): AgentManager {
     });
 
     if (result.code !== 0) {
-      throw new Error(result.stderr.trim() || "gemini --list-sessions 执行失败");
+      throw new Error(result.stderr.trim() || t().gemini.listSessionsFailed);
     }
 
     const sessions = parseGeminiSessions(result.stdout).sort((left, right) => {
@@ -221,10 +222,10 @@ export function createGeminiManager(): AgentManager {
     rootPath: GEMINI_ROOT,
     async isAvailable() {
       if (!pathExists(GEMINI_ROOT)) {
-        return { ok: false, reason: "未找到 ~/.gemini" };
+        return { ok: false, reason: t().gemini.missingRoot };
       }
       if (!isCommandAvailable("gemini")) {
-        return { ok: false, reason: "未安装 gemini CLI" };
+        return { ok: false, reason: t().gemini.missingCli };
       }
       return { ok: true };
     },
@@ -272,10 +273,10 @@ export function createGeminiManager(): AgentManager {
 
         if (result.code !== 0) {
           throw new Error(
-            result.stderr.trim() || `删除 Gemini 会话失败: ${entry.item.id}`,
+            result.stderr.trim() || t().gemini.deleteSessionFailed(entry.item.id),
           );
         }
-        details.push(`已删除 Gemini 会话 ${truncate(entry.item.title, 60)}`);
+        details.push(t().gemini.deletedSession(truncate(entry.item.title, 60)));
       }
 
       cachedSessions.delete(plan.projectId);
@@ -320,8 +321,8 @@ export function createGeminiManager(): AgentManager {
         plans.push({
           scope: "project",
           id: "cleanTmp",
-          label: "清理 tmp",
-          description: "删除项目在 ~/.gemini/tmp 下的临时与 checkpoint 数据",
+          label: t().gemini.cleanTmpLabel,
+          description: t().gemini.cleanTmpDesc,
           impact: { kind: "bytes", totalBytes },
           targets: tmpTargets,
         });
@@ -336,8 +337,8 @@ export function createGeminiManager(): AgentManager {
         plans.push({
           scope: "project",
           id: "cleanProjectFolder",
-          label: "清理项目",
-          description: "删除项目在 ~/.gemini 下的项目目录与索引",
+          label: t().gemini.cleanProjectLabel,
+          description: t().gemini.cleanProjectDesc,
           impact: { kind: "bytes", totalBytes },
           targets: folderTargets,
         });
@@ -350,7 +351,7 @@ export function createGeminiManager(): AgentManager {
       projectIds?: string[],
     ): Promise<CleanupResult> {
       if (actionId !== "cleanTmp" && actionId !== "cleanProjectFolder") {
-        throw new Error(`Gemini 不支持动作: ${actionId}`);
+        throw new Error(t().gemini.unsupportedAction(actionId));
       }
 
       const projectMap = getProjectMap(true);
@@ -368,7 +369,7 @@ export function createGeminiManager(): AgentManager {
           const freed = deletePaths([targetDir], [GEMINI_TMP_ROOT]);
           if (freed > 0) itemCount += 1;
           totalFreedBytes += freed;
-          details.push(`已清理 Gemini tmp: ${record.slug}`);
+          details.push(t().gemini.cleanedTmp(record.slug));
           continue;
         }
 
@@ -385,7 +386,7 @@ export function createGeminiManager(): AgentManager {
         }
         if (freed > 0) itemCount += 1;
         totalFreedBytes += freed;
-        details.push(`已清理 Gemini 项目目录: ${record.slug}`);
+        details.push(t().gemini.cleanedProject(record.slug));
       }
 
       invalidateCache();

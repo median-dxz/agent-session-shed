@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
+import { t as i18n } from "../i18n.ts";
 import { openSqlite } from "../sqlite-compat.ts";
 import { createAntigravityManager } from "./antigravity.ts";
 
@@ -318,10 +319,11 @@ test("Antigravity manager handles lifecycle and multi-level descendant cascade d
     "planDelete 预告字节数应与实际释放一致",
   );
   // details 中全局级联说明只应单独出现一次，不能拼到每条会话记录后
+  const cascadeMsg = i18n().antigravity.cascadedCleaned(3);
   assert.equal(delRes.details.length, 3);
-  assert.equal(delRes.details[0].includes("联动级联"), false);
-  assert.equal(delRes.details[1].includes("联动级联"), false);
-  assert.equal(delRes.details[2].includes("联动级联清理 3 个"), true);
+  assert.equal(delRes.details[0].includes(cascadeMsg), false);
+  assert.equal(delRes.details[1].includes(cascadeMsg), false);
+  assert.equal(delRes.details[2], cascadeMsg);
 
   for (const p of [
     session1Db,

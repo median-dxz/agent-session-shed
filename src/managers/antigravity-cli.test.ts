@@ -349,7 +349,11 @@ test("Antigravity CLI manager blocks orphan cleanup and stays resilient when con
   const delRes = await manager.deleteConversations(plan);
   assert.equal(delRes.itemCount, 1);
   assert.ok(
-    delRes.details.some((d) => d.includes("已跳过数据库索引清理")),
+    delRes.details.some(
+      (d) =>
+        d.includes("已跳过数据库索引清理") ||
+        d.includes("skipped database index cleanup"),
+    ),
     "deleteConversations details 应包含跳过数据库索引清理说明",
   );
   assert.equal(fs.existsSync(path.join(conversationsDir, `${s1}.pb`)), false);
