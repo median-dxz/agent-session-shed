@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { isSqliteSupported, openSqlite } from "./sqlite-compat.ts";
 
-test("openSqlite 可写模式自动设置 PRAGMA busy_timeout = 5000 (H7)", async (t) => {
+test("openSqlite sets PRAGMA busy_timeout to 5000 in writable mode", async (t) => {
   assert.equal(isSqliteSupported(), true);
 
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "agentcli-sqlite-"));
@@ -26,7 +26,7 @@ test("openSqlite 可写模式自动设置 PRAGMA busy_timeout = 5000 (H7)", asyn
   }
 });
 
-test("SqliteDb.finalizeStatements 释放已缓存语句后可安全执行 VACUUM (H7)", async (t) => {
+test("SqliteDb.finalizeStatements releases cached statements before VACUUM", async (t) => {
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "agentcli-vacuum-"));
   const dbPath = path.join(sandbox, "vacuum.sqlite");
 

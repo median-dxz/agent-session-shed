@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { formatDate, parseSafeDate } from "./format.ts";
 
-test("parseSafeDate 过滤无效输入与 Invalid Date", () => {
+test("parseSafeDate rejects invalid inputs and Invalid Date", () => {
   assert.equal(parseSafeDate(null), null);
   assert.equal(parseSafeDate(undefined), null);
   assert.equal(parseSafeDate(""), null);
@@ -26,7 +26,7 @@ test("parseSafeDate 过滤无效输入与 Invalid Date", () => {
   assert.equal(parseSafeDate(existing), existing);
 });
 
-test("formatDate 对 Invalid Date 兜底返回未知时间", () => {
+test("formatDate falls back to unknown time for invalid dates", () => {
   assert.equal(formatDate(null), "未知时间");
   assert.equal(formatDate(undefined), "未知时间");
   assert.equal(formatDate(new Date("invalid")), "未知时间");

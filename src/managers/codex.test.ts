@@ -89,7 +89,7 @@ async function initLogsDb(dbPath: string) {
   return db;
 }
 
-test("Codex 管理器 E2E：扫描、分流删除、分支保护、快捷维护、孤儿库与 zstd/长行解析", async (t) => {
+test("Codex manager handles scanning, routed deletes, branch protection, maintenance, orphan databases, and zstd/long-line parsing", async (t) => {
   const sandbox = makeSandboxDir("test-codex-e2e");
   t.after(() => cleanupDir(sandbox));
 
@@ -597,7 +597,7 @@ test("Codex 管理器 E2E：扫描、分流删除、分支保护、快捷维护�
   assert.equal(refreshedProjects[0].conversationCount, countBefore + 1);
 });
 
-test("H1 护栏：state 数据库损坏时坚决阻断孤儿数据库与孤儿可视化清理", async (t) => {
+test("Codex manager blocks orphan database and visualization cleanup when state DB is corrupted", async (t) => {
   const sandbox = makeSandboxDir("test-codex-corrupt-db");
   t.after(() => cleanupDir(sandbox));
 
@@ -659,7 +659,7 @@ test("H1 护栏：state 数据库损坏时坚决阻断孤儿数据库与孤儿�
   assert.equal(rows.length, 1);
 });
 
-test("H3 App Server RPC：Windows .cmd 启动、单次请求超时保留部分成功与进程崩溃即时响应", async (t) => {
+test("Codex App Server RPC handles .cmd launch, per-request timeout with partial success, and immediate crash recovery", async (t) => {
   const sandbox = makeSandboxDir("test-codex-rpc");
   t.after(() => cleanupDir(sandbox));
 

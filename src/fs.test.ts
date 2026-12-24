@@ -17,7 +17,7 @@ function createSandbox(prefix: string) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `agentcli-${prefix}-`));
 }
 
-test("assertPathAllowed 拒绝删除白名单根目录本身与前缀碰撞目录 (H2)", (t) => {
+test("assertPathAllowed rejects allowed root itself and prefix-colliding sibling paths", (t) => {
   const sandbox = createSandbox("fs-root");
   const allowedRoot = path.join(sandbox, "allowed");
   const siblingRoot = path.join(sandbox, "allowed-sibling");
@@ -58,7 +58,7 @@ test("assertPathAllowed 拒绝删除白名单根目录本身与前缀碰撞目�
   );
 });
 
-test("assertPathAllowed 通过 realpath 拦截符号链接穿透出白名单", (t) => {
+test("assertPathAllowed blocks symlinks escaping allowed root via realpath", (t) => {
   const sandbox = createSandbox("fs-symlink");
   const allowedRoot = path.join(sandbox, "allowed");
   const outsideDir = path.join(sandbox, "outside");
@@ -88,7 +88,7 @@ test("assertPathAllowed 通过 realpath 拦截符号链接穿透出白名单", (
   );
 });
 
-test("deletePaths 去重并剔除被父目录覆盖的子路径，不重复统计体积", (t) => {
+test("deletePaths deduplicates paths and omits children covered by parent directories", (t) => {
   const sandbox = createSandbox("fs-dedupe");
   const allowedRoot = path.join(sandbox, "root");
   const sessionDir = path.join(allowedRoot, "session-1");
@@ -120,7 +120,7 @@ test("deletePaths 去重并剔除被父目录覆盖的子路径，不重复统�
   assert.equal(fs.existsSync(standaloneFile), false);
 });
 
-test("deletePaths 在部分路径删除失败时不虚增释放体积并抛出清晰错误", async (t) => {
+test("deletePaths reports accurate freed bytes and throws on partial deletion failure", async (t) => {
   if (process.platform !== "win32") {
     // 仅在 Windows 上可通过占用目录句柄稳定触发 EBUSY，避免跨平台权限差异
     return;
@@ -154,7 +154,7 @@ test("deletePaths 在部分路径删除失败时不虚增释放体积并抛出�
   assert.equal(fs.existsSync(lockedDbPath), true);
 });
 
-test("getPathSize 对不存在路径返回 0 且正确统计嵌套目录", (t) => {
+test("getPathSize returns 0 for missing paths and sums nested directory sizes", (t) => {
   const sandbox = createSandbox("fs-size");
   const subDir = path.join(sandbox, "a", "b");
   fs.mkdirSync(subDir, { recursive: true });
@@ -169,7 +169,7 @@ test("getPathSize 对不存在路径返回 0 且正确统计嵌套目录", (t) =
   assert.equal(getPathSize(path.join(sandbox, "a")), 42);
 });
 
-test("writeJsonLines 通过同目录临时文件原子替换且不残留临时文件", (t) => {
+test("writeJsonLines atomically replaces target file without leaving temporary files", (t) => {
   const sandbox = createSandbox("fs-jsonl");
   const indexPath = path.join(sandbox, "history.jsonl");
 
@@ -196,7 +196,7 @@ test("writeJsonLines 通过同目录临时文件原子替换且不残留临时�
   assert.equal(fs.readFileSync(indexPath, "utf8"), "");
 });
 
-test("runCommand 安全执行 Windows 含空格与 & 路径的 .cmd 脚本且不触发命令注入", async (t) => {
+test("runCommand executes Windows .cmd paths with spaces and ampersands without command injection", async (t) => {
   if (process.platform !== "win32") {
     return;
   }

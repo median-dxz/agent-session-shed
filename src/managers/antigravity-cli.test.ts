@@ -39,7 +39,7 @@ async function initCliSummariesDb(dbPath: string) {
   return db;
 }
 
-test("Antigravity CLI 管理器 E2E 完整生命周期、.db 会话与孤儿维护测试", async (t) => {
+test("Antigravity CLI manager handles lifecycle, .db sessions, and orphan maintenance", async (t) => {
   const sandboxDir = makeSandbox("test-antigravity-cli");
   const conversationsDir = path.join(sandboxDir, "conversations");
   const brainDir = path.join(sandboxDir, "brain");
@@ -204,7 +204,7 @@ test("Antigravity CLI 管理器 E2E 完整生命周期、.db 会话与孤儿维�
   assert.equal(remainingHistory.includes(session2), true);
 });
 
-test("Antigravity CLI history.jsonl 跨工作区去重与 DB 多层后代级联删除测试", async (t) => {
+test("Antigravity CLI manager deduplicates history across workspaces and cascades multi-level DB deletes", async (t) => {
   const sandboxDir = makeSandbox("test-antigravity-cli-cascade");
   const conversationsDir = path.join(sandboxDir, "conversations");
   const brainDir = path.join(sandboxDir, "brain");
@@ -297,7 +297,7 @@ test("Antigravity CLI history.jsonl 跨工作区去重与 DB 多层后代级联�
   assert.equal(fs.readFileSync(historyPath, "utf8").trim(), "");
 });
 
-test("Antigravity CLI 损坏 conversation_summaries.db 时不崩溃且阻断孤儿清理", async (t) => {
+test("Antigravity CLI manager blocks orphan cleanup and stays resilient when conversation_summaries.db is corrupted", async (t) => {
   const sandboxDir = makeSandbox("test-antigravity-cli-corrupt-db");
   const conversationsDir = path.join(sandboxDir, "conversations");
   const brainDir = path.join(sandboxDir, "brain");

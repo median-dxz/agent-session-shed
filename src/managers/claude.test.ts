@@ -12,7 +12,7 @@ function makeSandbox(prefix: string) {
   );
 }
 
-test("Claude 管理器 E2E 生命周期测试 (Mock 沙箱)", async (t) => {
+test("Claude manager lists, plans, and deletes sessions cleanly", async (t) => {
   const sandboxDir = makeSandbox("test-claude");
   const projectA = path.join(sandboxDir, "project-alpha");
   fs.mkdirSync(projectA, { recursive: true });
@@ -98,7 +98,7 @@ test("Claude 管理器 E2E 生命周期测试 (Mock 沙箱)", async (t) => {
   assert.equal(fs.existsSync(s2Path), true);
 });
 
-test("extractClaudePreview 分块流式读取支持跨 16KB 边界多字节 UTF-8 且提前终止", (t) => {
+test("extractClaudePreview streams multi-byte UTF-8 across 16KB chunk boundaries and stops early", (t) => {
   const sandboxDir = makeSandbox("test-claude-stream");
   fs.mkdirSync(sandboxDir, { recursive: true });
   const jsonlPath = path.join(sandboxDir, "large.jsonl");

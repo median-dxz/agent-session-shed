@@ -53,7 +53,7 @@ function makeSandbox(prefix: string) {
   );
 }
 
-test("Antigravity 桌面端管理器 E2E 生命周期与多层后代级联删除测试 (Mock 沙箱)", async (t) => {
+test("Antigravity manager handles lifecycle and multi-level descendant cascade deletes", async (t) => {
   const sandboxDir = makeSandbox("test-antigravity-gui");
   const conversationsDir = path.join(sandboxDir, "conversations");
   const brainDir = path.join(sandboxDir, "brain");
@@ -377,7 +377,7 @@ test("Antigravity 桌面端管理器 E2E 生命周期与多层后代级联删除
   assert.equal(fs.existsSync(lateOrphanDir), false);
 });
 
-test("Antigravity H5 outside-of-project 唯一归属、非法 % URI 容错与 app_data_dir 过滤", async (t) => {
+test("Antigravity manager handles outside-of-project assignment, malformed percent-encoded URIs, and app_data_dir filtering", async (t) => {
   const sandboxDir = makeSandbox("test-antigravity-h5-m4");
   const dbPath = path.join(sandboxDir, "conversation_summaries.db");
   fs.mkdirSync(sandboxDir, { recursive: true });
@@ -479,7 +479,7 @@ test("Antigravity H5 outside-of-project 唯一归属、非法 % URI 容错与 ap
   );
 });
 
-test("Antigravity 多个同名项目独立识别与隔离测试", async (t) => {
+test("Antigravity manager isolates distinct projects sharing the same directory name", async (t) => {
   const sandboxDir = makeSandbox("test-antigravity-multi");
   const dbPath = path.join(sandboxDir, "conversation_summaries.db");
   fs.mkdirSync(sandboxDir, { recursive: true });
@@ -562,7 +562,7 @@ test("Antigravity 多个同名项目独立识别与隔离测试", async (t) => {
   );
 });
 
-test("Antigravity 损坏数据库阻断孤儿清理保护测试", async (t) => {
+test("Antigravity manager blocks orphan cleanup when conversation_summaries.db is corrupted", async (t) => {
   const sandboxDir = makeSandbox("test-antigravity-corrupt-db");
   const brainDir = path.join(sandboxDir, "brain");
   const annotationsDir = path.join(sandboxDir, "annotations");

@@ -190,7 +190,7 @@ describe("display formatting & alignment", () => {
     assert.ok(output.includes("将降级为本地删除"));
   });
 
-  test("printMaintenancePreviewItems uses neutral '个条目' overflow wording", () => {
+  test("printMaintenancePreviewItems uses neutral item overflow wording", () => {
     const items = Array.from({ length: 12 }, (_, i) => ({
       id: `item-${i}.pbtxt`,
       sizeBytes: 512,
