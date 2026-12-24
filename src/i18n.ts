@@ -301,6 +301,19 @@ Usage:
       "Fall back to offline cleanup (remove files and sync SQLite databases)? (y/N): ",
     stateDbUnhealthyWarning: (reason: string) =>
       `Codex state database could not be read (${reason}); only local files and readable auxiliary databases will be cleaned.`,
+    busyThreadsWarning: (count: number) =>
+      `${count} selected ${count === 1 ? "session appears" : "sessions appear"} to have an active writer lock; locked sessions will be skipped during deletion.`,
+    activeReasonLoaded: "currently loaded in App Server",
+    activeReasonWriterLocked: "writer lock is held",
+    activeReasonLoadedAndLocked:
+      "currently loaded in App Server and writer lock is held",
+    skippedActiveThread: (title: string, reason: string) =>
+      `Skipped active session: ${title} (${reason})`,
+    skippedHasLiveDescendants: (title: string, count: number) =>
+      `Skipped ${title} (${count} live child ${count === 1 ? "session" : "sessions"} outside selection)`,
+    residualSummary: (count: number) =>
+      `Post-delete check found ${count} residual ${count === 1 ? "entry" : "entries"} (no automatic repair performed):`,
+    residualItem: (shortId: string, store: string) => `  - ${shortId}: ${store}`,
     appServerNotice: (error: string) => `App Server: ${error}`,
     deletedViaAppServer: (title: string) => `Deleted via App Server: ${title}`,
     noteBranchUnlinked: " (unlinked branch and deleted)",
@@ -667,6 +680,18 @@ const zh: Messages = {
       "是否改用本地脱机清理（删除文件并执行 SQLite 数据库残留同步清理）？(y/N): ",
     stateDbUnhealthyWarning: (reason: string) =>
       `Codex state 数据库读取异常（${reason}），仅会清理本地文件与可读辅助库。`,
+    busyThreadsWarning: (count: number) =>
+      `选中的条目中有 ${count} 个会话存在活跃写入锁，执行删除时将自动跳过。`,
+    activeReasonLoaded: "当前已在 App Server 中加载",
+    activeReasonWriterLocked: "写入锁被占用",
+    activeReasonLoadedAndLocked: "当前已在 App Server 中加载且写入锁被占用",
+    skippedActiveThread: (title: string, reason: string) =>
+      `已跳过活跃会话: ${title}（${reason}）`,
+    skippedHasLiveDescendants: (title: string, count: number) =>
+      `已跳过 ${title}（存在 ${count} 个未选中的存活子会话）`,
+    residualSummary: (count: number) =>
+      `删除后只读校验发现 ${count} 处残留（未执行自动修复）:`,
+    residualItem: (shortId: string, store: string) => `  - ${shortId}: ${store}`,
     appServerNotice: (error: string) => `App Server 提示: ${error}`,
     deletedViaAppServer: (title: string) => `已通过 App Server 删除 ${title}`,
     noteBranchUnlinked: " (已解除分支依赖并清理)",

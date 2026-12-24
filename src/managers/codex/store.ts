@@ -1,9 +1,11 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 import {
   cleanDisplayPath,
   deletePaths,
+  getHomePath,
   getPathSize,
   listFilesRecursive,
   normalizePath,
@@ -58,7 +60,57 @@ export interface CodexScanSnapshot {
   records: CodexThreadRecord[];
   liveIds: Set<string>;
   liveIdsLower: Set<string>;
+  parentToChildren: Map<string, Set<string>>;
   orphanVisualizations: ResidualVisualizationItem[];
+}
+
+export interface DeletionResidual {
+  id: string;
+  store: string;
+}
+
+export function resolveCodexRoot(customRoot?: string): string {
+  if (customRoot && customRoot.trim()) {
+    return customRoot;
+  }
+  const envHome = process.env.CODEX_HOME?.trim();
+  if (envHome) {
+    return path.resolve(envHome);
+  }
+  return getHomePath(".codex");
+}
+
+export function collectCodexDescendants(
+  rootIds: Iterable<string>,
+  parentToChildren: Map<string, Set<string>>,
+): Set<string> {
+  const result = new Set<string>();
+  const queue: string[] = [];
+
+  for (const rawId of rootIds) {
+    const trimmed = rawId.trim();
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    if (!result.has(lower)) {
+      result.add(lower);
+      queue.push(lower);
+    }
+  }
+
+  for (let i = 0; i < queue.length; i++) {
+    const current = queue[i];
+    const children = parentToChildren.get(current);
+    if (!children) continue;
+    for (const child of children) {
+      const childLower = child.trim().toLowerCase();
+      if (childLower && !result.has(childLower)) {
+        result.add(childLower);
+        queue.push(childLower);
+      }
+    }
+  }
+
+  return result;
 }
 
 export interface OrphanThreadDataSummary {
@@ -94,8 +146,15 @@ interface CodexDbThreadRow {
   updated_at_ms?: number;
   rollout_path?: string;
   thread_source?: string;
+  source?: string;
   agent_path?: string;
   cwd?: string;
+}
+
+interface ParsedCodexSource {
+  isGuardian: boolean;
+  isExec: boolean;
+  parentId?: string;
 }
 
 interface CodexDbEdgeRow {
@@ -238,6 +297,198 @@ const UUID_REGEX =
 const HEAD_SCAN_MAX_LINES = 10;
 const HEAD_SCAN_MAX_BYTES = 256 * 1024;
 const HEAD_SCAN_CHUNK_BYTES = 16 * 1024;
+const VERIFY_HISTORY_TABLES = [
+  "thread_turns",
+  "thread_items",
+  "thread_realtime_items",
+  "thread_history_projection_state",
+] as const;
+const SQL_IN_CHUNK_SIZE = 200;
+const LOCK_PROBE_BATCH_SIZE = 200;
+const LOCK_PROBE_TIMEOUT_MS = 5000;
+
+const POSIX_PYTHON_LOCK_PROBE = [
+  "import errno, fcntl, os, sys",
+  "for i, p in enumerate(sys.argv[1:]):",
+  "    fd = None",
+  "    try:",
+  "        fd = os.open(p, os.O_RDONLY)",
+  "        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)",
+  "        fcntl.flock(fd, fcntl.LOCK_UN)",
+  "    except OSError as e:",
+  "        if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN):",
+  "            print(i)",
+  "    finally:",
+  "        if fd is not None:",
+  "            try:",
+  "                os.close(fd)",
+  "            except OSError:",
+  "                pass",
+].join("\n");
+
+const POSIX_FLOCK_PROBE = [
+  "command -v flock >/dev/null 2>&1 || exit 127",
+  "idx=0",
+  'for p in "$@"; do',
+  '  if [ -f "$p" ]; then',
+  "    (",
+  '      exec 9< "$p" 2>/dev/null || exit 0',
+  "      flock -n 9 2>/dev/null || exit 42",
+  "    )",
+  '    if [ "$?" -eq 42 ]; then',
+  '      printf \'%s\\n\' "$idx"',
+  "    fi",
+  "  fi",
+  "  idx=$((idx + 1))",
+  "done",
+].join("\n");
+
+function isExistingRegularFile(filePath: string): boolean {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function probeWindowsLockFile(lockPath: string): boolean {
+  let fd: number | null = null;
+  try {
+    try {
+      fd = fs.openSync(lockPath, "r+");
+    } catch (err: any) {
+      if (err?.code === "ENOENT") return false;
+      if (err?.code === "EBUSY") return true;
+      if (err?.code === "EPERM" || err?.code === "EACCES") {
+        // Read-only attribute or restricted write ACL: fall back to read-only open
+        // so active LockFileEx byte-range locks are still detected without flagging
+        // stale read-only lock files as busy.
+        fd = fs.openSync(lockPath, "r");
+      } else {
+        return false;
+      }
+    }
+    const probeBuf = Buffer.allocUnsafe(1);
+    fs.readSync(fd, probeBuf, 0, 1, 0);
+    return false;
+  } catch (err: any) {
+    return err?.code === "EBUSY";
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function parseBusyIndexLines(stdout: string, offset: number, out: Set<number>): void {
+  for (const line of stdout.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const relIdx = Number(trimmed);
+    if (Number.isInteger(relIdx) && relIdx >= 0) {
+      out.add(offset + relIdx);
+    }
+  }
+}
+
+function probePosixLockFiles(lockPaths: string[]): Set<number> {
+  const busyIndices = new Set<number>();
+  if (lockPaths.length === 0) return busyIndices;
+
+  let preferFlockFallback = false;
+
+  for (let offset = 0; offset < lockPaths.length; offset += LOCK_PROBE_BATCH_SIZE) {
+    const batch = lockPaths.slice(offset, offset + LOCK_PROBE_BATCH_SIZE);
+
+    if (!preferFlockFallback) {
+      const pyRes = spawnSync("python3", ["-c", POSIX_PYTHON_LOCK_PROBE, ...batch], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+        timeout: LOCK_PROBE_TIMEOUT_MS,
+      });
+      if (!pyRes.error && pyRes.status === 0) {
+        parseBusyIndexLines(pyRes.stdout ?? "", offset, busyIndices);
+        continue;
+      }
+      preferFlockFallback = true;
+    }
+
+    const flockRes = spawnSync("sh", ["-c", POSIX_FLOCK_PROBE, "_", ...batch], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: LOCK_PROBE_TIMEOUT_MS,
+    });
+    if (!flockRes.error && flockRes.status === 0) {
+      parseBusyIndexLines(flockRes.stdout ?? "", offset, busyIndices);
+      continue;
+    }
+
+    // Neither python3 nor flock is available: fail open to not-busy.
+    break;
+  }
+
+  return busyIndices;
+}
+
+function parseCodexSource(raw: unknown): ParsedCodexSource {
+  let value: unknown = raw;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) {
+      return { isGuardian: false, isExec: false };
+    }
+    if (trimmed.startsWith("{") || trimmed.startsWith('"')) {
+      try {
+        value = JSON.parse(trimmed);
+      } catch {
+        // fall through and inspect as plain string
+      }
+    }
+    if (typeof value === "string") {
+      const normalized = value.trim();
+      return {
+        isGuardian:
+          normalized === "guardian" || normalized === "guardian_review",
+        isExec: normalized === "exec" || normalized === "cli_exec",
+      };
+    }
+  }
+
+  if (!value || typeof value !== "object") {
+    return { isGuardian: false, isExec: false };
+  }
+
+  const obj = value as Record<string, unknown>;
+  const subagent =
+    obj.subagent && typeof obj.subagent === "object"
+      ? (obj.subagent as Record<string, unknown>)
+      : null;
+
+  const isGuardian =
+    subagent?.other === "guardian" ||
+    subagent?.other === "guardian_review" ||
+    obj.subagent === "guardian";
+
+  const threadSpawn =
+    subagent?.thread_spawn && typeof subagent.thread_spawn === "object"
+      ? (subagent.thread_spawn as Record<string, unknown>)
+      : null;
+
+  const rawParentId =
+    typeof threadSpawn?.parent_thread_id === "string"
+      ? threadSpawn.parent_thread_id.trim()
+      : "";
+
+  return {
+    isGuardian,
+    isExec: false,
+    ...(rawParentId ? { parentId: rawParentId } : {}),
+  };
+}
 
 function isRolloutFile(filePath: string): boolean {
   return filePath.endsWith(".jsonl") || filePath.endsWith(".jsonl.zst");
@@ -309,12 +560,20 @@ function parseHeadLinesMeta(lines: string[]): CodexRolloutMeta {
       if (typeof p.id === "string" && !id) id = p.id;
       if (typeof p.cwd === "string" && !cwd) cwd = p.cwd;
       if (typeof p.timestamp === "string" && !timestamp) timestamp = p.timestamp;
-      if (typeof p.parent_id === "string" && !parentId) parentId = p.parent_id;
 
-      if (p.source?.subagent?.other === "guardian" || p.source === "guardian") {
+      const parsedSource = parseCodexSource(p.source);
+      if (!parentId) {
+        if (typeof p.parent_id === "string" && p.parent_id.trim()) {
+          parentId = p.parent_id.trim();
+        } else if (parsedSource.parentId) {
+          parentId = parsedSource.parentId;
+        }
+      }
+
+      if (parsedSource.isGuardian) {
         isGuardian = true;
       }
-      if (p.source === "exec" || p.command === "exec") {
+      if (parsedSource.isExec || p.command === "exec") {
         isExec = true;
       }
 
@@ -488,6 +747,7 @@ export class CodexStore {
   readonly archivedRoot: string;
   readonly indexPath: string;
   readonly visualizationsRoot: string;
+  readonly writerLocksRoot: string;
   private readonly allowedDeleteRoots: string[];
 
   constructor(codexRoot: string) {
@@ -496,6 +756,7 @@ export class CodexStore {
     this.archivedRoot = path.join(codexRoot, "archived_sessions");
     this.indexPath = path.join(codexRoot, "session_index.jsonl");
     this.visualizationsRoot = path.join(codexRoot, "visualizations");
+    this.writerLocksRoot = path.join(codexRoot, "thread-writer-locks");
     this.allowedDeleteRoots = [
       this.sessionsRoot,
       this.archivedRoot,
@@ -597,6 +858,7 @@ export class CodexStore {
         "updated_at_ms",
         "rollout_path",
         "thread_source",
+        "source",
         "agent_path",
         "cwd",
       ].filter((col) => availableCols.has(col));
@@ -637,6 +899,18 @@ export class CodexStore {
             parentToChildren.set(pLower, set);
             childToParent.set(cLower, p);
           }
+        }
+      }
+
+      for (const [lowerId, row] of threads.entries()) {
+        if (childToParent.has(lowerId) || !row.source) continue;
+        const parsedParent = parseCodexSource(row.source).parentId;
+        if (parsedParent) {
+          const pLower = parsedParent.toLowerCase();
+          const set = parentToChildren.get(pLower) ?? new Set<string>();
+          set.add(lowerId);
+          parentToChildren.set(pLower, set);
+          childToParent.set(lowerId, parsedParent);
         }
       }
 
@@ -826,10 +1100,11 @@ export class CodexStore {
         dbTitle !== `会话 ${shortId}` &&
         dbTitle !== `Session ${shortId}` &&
         dbTitle.toLowerCase() !== lowerId;
+      const hasDbSource = Boolean(dbRow?.thread_source || dbRow?.source);
       const needsFileMeta =
         !dbRow?.cwd ||
         !hasRealDbTitle ||
-        !dbRow?.thread_source ||
+        !hasDbSource ||
         !childToParent.has(lowerId);
 
       if (!needsFileMeta) continue;
@@ -899,11 +1174,15 @@ export class CodexStore {
       }
 
       const isArchived = Boolean(fileInfo?.isArchived || dbRow?.archived === 1);
+      const dbSource = parseCodexSource(dbRow?.source);
       const isGuardian =
         dbRow?.thread_source === "guardian_review" ||
+        dbSource.isGuardian ||
         Boolean(fileMeta?.isGuardian);
       const isExec =
-        dbRow?.thread_source === "cli_exec" || Boolean(fileMeta?.isExec);
+        dbRow?.thread_source === "cli_exec" ||
+        dbSource.isExec ||
+        Boolean(fileMeta?.isExec);
 
       let rawTitle =
         dbRow?.title?.trim() || indexItem?.thread_name?.trim() || "";
@@ -971,8 +1250,221 @@ export class CodexStore {
       records,
       liveIds,
       liveIdsLower,
+      parentToChildren,
       orphanVisualizations,
     };
+  }
+
+  findBusyThreadIds(threadIds: Iterable<string>): Set<string> {
+    const busy = new Set<string>();
+    if (!pathExists(this.writerLocksRoot)) {
+      return busy;
+    }
+
+    const candidates: Array<{ id: string; lockPath: string }> = [];
+    const seenIds = new Set<string>();
+
+    for (const rawId of threadIds) {
+      const id = rawId.trim();
+      if (
+        !id ||
+        seenIds.has(id) ||
+        id.includes("/") ||
+        id.includes("\\") ||
+        id.includes("..")
+      ) {
+        continue;
+      }
+      seenIds.add(id);
+
+      const directPath = path.join(this.writerLocksRoot, `${id}.lock`);
+      if (isExistingRegularFile(directPath)) {
+        candidates.push({ id, lockPath: directPath });
+        continue;
+      }
+
+      const lowerId = id.toLowerCase();
+      if (lowerId !== id) {
+        const lowerPath = path.join(this.writerLocksRoot, `${lowerId}.lock`);
+        if (isExistingRegularFile(lowerPath)) {
+          candidates.push({ id, lockPath: lowerPath });
+        }
+      }
+    }
+
+    if (candidates.length === 0) {
+      return busy;
+    }
+
+    if (process.platform === "win32") {
+      for (const candidate of candidates) {
+        if (probeWindowsLockFile(candidate.lockPath)) {
+          busy.add(candidate.id);
+        }
+      }
+      return busy;
+    }
+
+    const busyIndices = probePosixLockFiles(
+      candidates.map((c) => c.lockPath),
+    );
+    for (const idx of busyIndices) {
+      const candidate = candidates[idx];
+      if (candidate) {
+        busy.add(candidate.id);
+      }
+    }
+    return busy;
+  }
+
+  isThreadWriterBusy(threadId: string): boolean {
+    return this.findBusyThreadIds([threadId]).size > 0;
+  }
+
+  async verifyDeletionResiduals(
+    deletedIds: Iterable<string>,
+    trackedPaths?: Map<string, string[]>,
+  ): Promise<DeletionResidual[]> {
+    const deletedByLower = new Map<string, string>();
+    for (const rawId of deletedIds) {
+      const trimmed = rawId.trim();
+      if (!trimmed) continue;
+      const lower = trimmed.toLowerCase();
+      if (!deletedByLower.has(lower)) {
+        deletedByLower.set(lower, trimmed);
+      }
+    }
+    if (deletedByLower.size === 0) {
+      return [];
+    }
+
+    const lowerIds = Array.from(deletedByLower.keys());
+    const residuals: DeletionResidual[] = [];
+    const seenResiduals = new Set<string>();
+    const addResidual = (lowerId: string, store: string) => {
+      const canonicalId = deletedByLower.get(lowerId) ?? lowerId;
+      const key = `${lowerId}\0${store}`;
+      if (seenResiduals.has(key)) return;
+      seenResiduals.add(key);
+      residuals.push({ id: canonicalId, store });
+    };
+
+    const queryMatchingLowerIds = (
+      db: SqliteDb,
+      table: string,
+      column: string,
+    ): string[] => {
+      const matched: string[] = [];
+      for (let i = 0; i < lowerIds.length; i += SQL_IN_CHUNK_SIZE) {
+        const chunk = lowerIds.slice(i, i + SQL_IN_CHUNK_SIZE);
+        const placeholders = chunk.map(() => "?").join(", ");
+        const rows = db
+          .prepare(
+            `SELECT DISTINCT LOWER(${column}) AS tid FROM ${table} WHERE ${column} IS NOT NULL AND LOWER(${column}) IN (${placeholders})`,
+          )
+          .all(...chunk) as Array<{ tid: string }>;
+        for (const row of rows) {
+          if (row.tid) matched.push(row.tid);
+        }
+      }
+      return matched;
+    };
+
+    // 1. state_*.sqlite (readonly): check threads table
+    if (isSqliteSupported()) {
+      const stateDbPath = this.getStateDbPath();
+      if (stateDbPath && pathExists(stateDbPath)) {
+        let db: SqliteDb | null = null;
+        try {
+          db = await openSqlite(stateDbPath, { readonly: true });
+          const existingTables = getExistingTables(db);
+          if (existingTables.has("threads")) {
+            const colRows = db
+              .prepare("PRAGMA table_info(threads)")
+              .all() as Array<{ name: string }>;
+            if (colRows.some((c) => c.name === "id")) {
+              const storeLabel = `${path.basename(stateDbPath)}:threads`;
+              for (const tid of queryMatchingLowerIds(db, "threads", "id")) {
+                addResidual(tid, storeLabel);
+              }
+            }
+          }
+        } catch {
+          // readonly verification skips unreadable DB without mutating
+        } finally {
+          db?.close();
+        }
+      }
+    }
+
+    // 2. Physical rollout files (expanded with .jsonl / .jsonl.zst siblings)
+    if (trackedPaths !== undefined) {
+      const trackedByLower = new Map<string, string[]>();
+      for (const [rawId, paths] of trackedPaths.entries()) {
+        const lower = rawId.trim().toLowerCase();
+        if (!lower || !paths || paths.length === 0) continue;
+        const list = trackedByLower.get(lower) ?? [];
+        list.push(...paths);
+        trackedByLower.set(lower, list);
+      }
+      for (const lowerId of lowerIds) {
+        const rawPaths = trackedByLower.get(lowerId);
+        if (!rawPaths || rawPaths.length === 0) continue;
+        for (const filePath of expandRolloutSiblings(rawPaths)) {
+          if (pathExists(filePath)) {
+            addResidual(lowerId, `rollout:${path.basename(filePath)}`);
+          }
+        }
+      }
+    } else {
+      const diskFiles = [
+        ...listFilesRecursive(this.sessionsRoot, isRolloutFile),
+        ...listFilesRecursive(this.archivedRoot, isRolloutFile),
+      ];
+      for (const filePath of diskFiles) {
+        const lowerId = extractSessionIdFromFile(filePath).toLowerCase();
+        if (deletedByLower.has(lowerId)) {
+          addResidual(lowerId, `rollout:${path.basename(filePath)}`);
+        }
+      }
+    }
+
+    // 3. session_index.jsonl
+    if (pathExists(this.indexPath)) {
+      for (const row of readJsonLines<CodexActiveIndexItem>(this.indexPath)) {
+        const rowIdLower =
+          typeof row?.id === "string" ? row.id.trim().toLowerCase() : "";
+        if (rowIdLower && deletedByLower.has(rowIdLower)) {
+          addResidual(rowIdLower, "session_index.jsonl");
+        }
+      }
+    }
+
+    // 4. thread_history_*.sqlite (readonly)
+    if (isSqliteSupported()) {
+      const historyDbPath = this.getLatestDbPath("thread_history");
+      if (historyDbPath && pathExists(historyDbPath)) {
+        let db: SqliteDb | null = null;
+        try {
+          db = await openSqlite(historyDbPath, { readonly: true });
+          const existingTables = getExistingTables(db);
+          const dbBase = path.basename(historyDbPath);
+          for (const table of VERIFY_HISTORY_TABLES) {
+            if (!existingTables.has(table)) continue;
+            const storeLabel = `${dbBase}:${table}`;
+            for (const tid of queryMatchingLowerIds(db, table, "thread_id")) {
+              addResidual(tid, storeLabel);
+            }
+          }
+        } catch {
+          // readonly verification skips unreadable DB without mutating
+        } finally {
+          db?.close();
+        }
+      }
+    }
+
+    return residuals;
   }
 
   deleteRolloutFiles(rolloutPaths: string[]): number {

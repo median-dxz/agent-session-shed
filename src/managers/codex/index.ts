@@ -1,6 +1,6 @@
 import path from "node:path";
 import { formatFreedSpace } from "../../format.ts";
-import { getHomePath, getPathSize, pathExists } from "../../fs.ts";
+import { getPathSize, pathExists } from "../../fs.ts";
 import { t } from "../../i18n.ts";
 import { isSqliteSupported } from "../../sqlite-compat.ts";
 import type {
@@ -19,9 +19,12 @@ import type {
 import {
   createCodexAppServer,
   type CodexAppServer,
+  type CodexAppServerSession,
 } from "./app-server.ts";
 import {
   CodexStore,
+  collectCodexDescendants,
+  resolveCodexRoot,
   type CodexScanSnapshot,
   type CodexThreadRecord,
   type OrphanThreadDataSummary,
@@ -194,7 +197,7 @@ function measurePathsBytes(paths: string[]): number {
 export function createCodexManager(
   options: CreateCodexManagerOptions = {},
 ): AgentManager {
-  const rootPath = options.rootPath ?? getHomePath(".codex");
+  const rootPath = resolveCodexRoot(options.rootPath);
   const store = new CodexStore(rootPath);
   const appServer = options.appServer ?? createCodexAppServer();
 
@@ -259,6 +262,280 @@ export function createCodexManager(
     return { snapshot, selectedRecords };
   };
 
+  const executeRecordDeletions = async (
+    records: CodexThreadRecord[],
+    snapshot: CodexScanSnapshot,
+    execOptions: {
+      deletePhysicalRollouts: boolean;
+      formatSummary?: (count: number, freedBytes: number) => string;
+    },
+  ): Promise<CleanupResult> => {
+    if (records.length === 0) {
+      return { itemCount: 0, totalFreedBytes: 0, details: [] };
+    }
+
+    const details: string[] = [];
+    const targetIdsLower = new Set(records.map((r) => r.id.toLowerCase()));
+    const scopeById = new Map<string, Set<string>>();
+    const allScopeIds = new Set<string>();
+    const unexpectedDescCountById = new Map<string, number>();
+
+    for (const record of records) {
+      const scope = collectCodexDescendants(
+        [record.id],
+        snapshot.parentToChildren,
+      );
+      scopeById.set(record.id, scope);
+      for (const id of scope) allScopeIds.add(id);
+      allScopeIds.add(record.id);
+    }
+
+    const hasOpenSession = typeof appServer.openSession === "function";
+    let session: CodexAppServerSession | null = null;
+    const deletedIds = new Set<string>();
+    const localDeletedIds = new Set<string>();
+    const trackedRolloutPaths = new Map<string, string[]>();
+    let totalFreedBytes = 0;
+
+    try {
+      if (appServer.isAvailable() && hasOpenSession) {
+        try {
+          session = await appServer.openSession!();
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          details.push(t().codex.appServerNotice(msg));
+        }
+      }
+
+      const loadedLower = new Set<string>();
+      if (session) {
+        try {
+          const loaded = await session.listLoadedThreads();
+          for (const id of loaded) {
+            const lower = id.trim().toLowerCase();
+            if (lower) loadedLower.add(lower);
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          details.push(t().codex.appServerNotice(msg));
+        }
+
+        for (const record of records) {
+          if (record.hasLiveChildren || record.isMissingFile) continue;
+          try {
+            const liveDescendants = await session.listDescendants(record.id);
+            const scope = scopeById.get(record.id)!;
+            let unexpectedCount = 0;
+            for (const descId of liveDescendants) {
+              const lower = descId.trim().toLowerCase();
+              if (!lower) continue;
+              scope.add(lower);
+              allScopeIds.add(lower);
+              if (!targetIdsLower.has(lower)) {
+                unexpectedCount += 1;
+              }
+            }
+            if (unexpectedCount > 0) {
+              unexpectedDescCountById.set(record.id, unexpectedCount);
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            details.push(t().codex.appServerNotice(msg));
+          }
+        }
+      }
+
+      const busyLower = new Set<string>();
+      for (const id of store.findBusyThreadIds(allScopeIds)) {
+        const lower = id.trim().toLowerCase();
+        if (lower) busyLower.add(lower);
+      }
+
+      const activeRecords: CodexThreadRecord[] = [];
+      for (const record of records) {
+        const scope = scopeById.get(record.id)!;
+        let hasLoaded = false;
+        let hasBusy = false;
+        for (const idLower of scope) {
+          if (loadedLower.has(idLower)) hasLoaded = true;
+          if (busyLower.has(idLower)) hasBusy = true;
+        }
+        if (hasLoaded || hasBusy) {
+          const reason =
+            hasLoaded && hasBusy
+              ? t().codex.activeReasonLoadedAndLocked
+              : hasLoaded
+                ? t().codex.activeReasonLoaded
+                : t().codex.activeReasonWriterLocked;
+          details.push(t().codex.skippedActiveThread(record.title, reason));
+          continue;
+        }
+
+        const unexpectedCount = unexpectedDescCountById.get(record.id) ?? 0;
+        if (unexpectedCount > 0) {
+          details.push(
+            t().codex.skippedHasLiveDescendants(record.title, unexpectedCount),
+          );
+          continue;
+        }
+
+        activeRecords.push(record);
+      }
+
+      const directLocalRecords: CodexThreadRecord[] = [];
+      const rpcCandidates: CodexThreadRecord[] = [];
+
+      for (const record of activeRecords) {
+        if (record.hasLiveChildren || record.isMissingFile) {
+          directLocalRecords.push(record);
+        } else {
+          rpcCandidates.push(record);
+        }
+      }
+
+      const fallbackRecords: CodexThreadRecord[] = [...directLocalRecords];
+
+      const recordRpcDeleted = (
+        record: CodexThreadRecord,
+        rolloutSizeBefore: number,
+      ) => {
+        deletedIds.add(record.id);
+        trackedRolloutPaths.set(record.id, record.rolloutPaths);
+
+        // 清理关联可视化目录，并清干净 RPC 后可能残留的 .jsonl / .jsonl.zst 副本
+        const visFreed = store.deleteVisualizationDirs(record.visualizationPaths);
+        const residualRolloutFreed = store.deleteRolloutFiles(
+          record.rolloutPaths,
+        );
+        const rolloutFreed = Math.max(rolloutSizeBefore, residualRolloutFreed);
+        totalFreedBytes += rolloutFreed + visFreed;
+
+        details.push(t().codex.deletedViaAppServer(record.title));
+      };
+
+      if (
+        rpcCandidates.length > 0 &&
+        (session || (!hasOpenSession && appServer.isAvailable()))
+      ) {
+        const rolloutSizeBefore = new Map<string, number>();
+        for (const record of rpcCandidates) {
+          rolloutSizeBefore.set(
+            record.id,
+            measurePathsBytes(record.rolloutPaths),
+          );
+        }
+
+        if (session) {
+          for (let i = 0; i < rpcCandidates.length; i += 1) {
+            const record = rpcCandidates[i];
+            try {
+              const rpcRes = await session.deleteThread(record.id);
+              if (rpcRes.ok) {
+                recordRpcDeleted(
+                  record,
+                  rolloutSizeBefore.get(record.id) ?? 0,
+                );
+              } else {
+                if (rpcRes.error) {
+                  details.push(t().codex.appServerNotice(rpcRes.error));
+                }
+                fallbackRecords.push(record);
+              }
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              details.push(t().codex.appServerNotice(msg));
+              fallbackRecords.push(...rpcCandidates.slice(i));
+              break;
+            }
+          }
+        } else {
+          const rpcResult = await appServer.deleteThreads(
+            rpcCandidates.map((r) => r.id),
+          );
+          const rpcSuccessSet = new Set(rpcResult.deletedIds);
+
+          if (rpcResult.error) {
+            details.push(t().codex.appServerNotice(rpcResult.error));
+          }
+
+          for (const record of rpcCandidates) {
+            if (rpcSuccessSet.has(record.id)) {
+              recordRpcDeleted(record, rolloutSizeBefore.get(record.id) ?? 0);
+            } else {
+              fallbackRecords.push(record);
+            }
+          }
+        }
+      } else {
+        fallbackRecords.push(...rpcCandidates);
+      }
+
+      for (const record of fallbackRecords) {
+        trackedRolloutPaths.set(record.id, record.rolloutPaths);
+        if (execOptions.deletePhysicalRollouts) {
+          totalFreedBytes += store.deleteRecordFiles(record);
+        } else {
+          totalFreedBytes += store.deleteVisualizationDirs(
+            record.visualizationPaths,
+          );
+        }
+        deletedIds.add(record.id);
+        localDeletedIds.add(record.id);
+
+        const note = record.hasLiveChildren
+          ? t().codex.noteBranchUnlinked
+          : record.isMissingFile
+            ? t().codex.noteMissingCursor
+            : t().codex.noteOfflineCleanup;
+        details.push(t().codex.deletedLocally(record.title, note));
+      }
+
+      if (localDeletedIds.size > 0) {
+        const { errors } = await store.syncStorageAfterDeletion(localDeletedIds);
+        if (errors.length > 0) {
+          for (const err of errors) {
+            details.push(t().codex.dbSyncWarning(err));
+          }
+        } else {
+          details.push(t().codex.dbSyncSuccess);
+        }
+      }
+    } finally {
+      session?.close();
+    }
+
+    if (deletedIds.size > 0) {
+      if (execOptions.formatSummary) {
+        details.unshift(
+          execOptions.formatSummary(deletedIds.size, totalFreedBytes),
+        );
+      }
+
+      const residuals = await store.verifyDeletionResiduals(
+        deletedIds,
+        trackedRolloutPaths,
+      );
+      if (residuals.length > 0) {
+        details.push(t().codex.residualSummary(residuals.length));
+        const maxDisplay = 10;
+        for (const item of residuals.slice(0, maxDisplay)) {
+          details.push(t().codex.residualItem(item.id.slice(0, 8), item.store));
+        }
+        if (residuals.length > maxDisplay) {
+          details.push(t().ui.moreItems(residuals.length - maxDisplay));
+        }
+      }
+
+      invalidateCache();
+    }
+
+    return {
+      itemCount: deletedIds.size,
+      totalFreedBytes,
+      details,
+    };
+  };
+
   return {
     kind: "codex",
     label: "Codex",
@@ -266,7 +543,7 @@ export function createCodexManager(
 
     async isAvailable() {
       if (!pathExists(rootPath)) {
-        return { ok: false, reason: t().codex.missingRoot };
+        return { ok: false, reason: t().common.notFound(rootPath) };
       }
       const stateDb = store.getStateDbPath();
       if (stateDb && !isSqliteSupported()) {
@@ -339,6 +616,47 @@ export function createCodexManager(
         });
       }
 
+      if (selectedRecords.length > 0) {
+        const scopeIds = new Set<string>();
+        const scopeById = new Map<string, Set<string>>();
+        for (const record of selectedRecords) {
+          const scope = collectCodexDescendants(
+            [record.id],
+            snapshot.parentToChildren,
+          );
+          scopeById.set(record.id, scope);
+          for (const id of scope) scopeIds.add(id);
+          scopeIds.add(record.id);
+        }
+        const busyLower = new Set(
+          Array.from(store.findBusyThreadIds(scopeIds), (id) =>
+            id.toLowerCase(),
+          ),
+        );
+        if (busyLower.size > 0) {
+          let busyCount = 0;
+          for (const record of selectedRecords) {
+            const scope = scopeById.get(record.id)!;
+            let hit = busyLower.has(record.id.toLowerCase());
+            if (!hit) {
+              for (const id of scope) {
+                if (busyLower.has(id)) {
+                  hit = true;
+                  break;
+                }
+              }
+            }
+            if (hit) busyCount += 1;
+          }
+          if (busyCount > 0) {
+            warnings.push({
+              severity: "warn",
+              message: t().codex.busyThreadsWarning(busyCount),
+            });
+          }
+        }
+      }
+
       const estimatedFreedBytes = selectedRecords.reduce(
         (sum, r) => sum + r.sizeBytes,
         0,
@@ -354,106 +672,14 @@ export function createCodexManager(
     },
 
     async deleteConversations(plan: DeletePlan): Promise<CleanupResult> {
-      const { selectedRecords } = await resolveProjectRecords(
+      const { snapshot, selectedRecords } = await resolveProjectRecords(
         plan.projectId,
         plan.selectedIds,
       );
 
-      if (selectedRecords.length === 0) {
-        return { itemCount: 0, totalFreedBytes: 0, details: [] };
-      }
-
-      const deletedIds = new Set<string>();
-      let totalFreedBytes = 0;
-      const details: string[] = [];
-
-      const directLocalRecords: CodexThreadRecord[] = [];
-      const rpcCandidates: CodexThreadRecord[] = [];
-
-      for (const record of selectedRecords) {
-        if (record.hasLiveChildren || record.isMissingFile) {
-          directLocalRecords.push(record);
-        } else {
-          rpcCandidates.push(record);
-        }
-      }
-
-      const fallbackRecords: CodexThreadRecord[] = [...directLocalRecords];
-
-      if (rpcCandidates.length > 0 && appServer.isAvailable()) {
-        const rolloutSizeBefore = new Map<string, number>();
-        for (const record of rpcCandidates) {
-          rolloutSizeBefore.set(
-            record.id,
-            measurePathsBytes(record.rolloutPaths),
-          );
-        }
-
-        const rpcResult = await appServer.deleteThreads(
-          rpcCandidates.map((r) => r.id),
-        );
-        const rpcSuccessSet = new Set(rpcResult.deletedIds);
-        const rpcFailedSet = new Set(rpcResult.failedIds);
-
-        if (rpcResult.error) {
-          details.push(t().codex.appServerNotice(rpcResult.error));
-        }
-
-        for (const record of rpcCandidates) {
-          if (rpcSuccessSet.has(record.id)) {
-            deletedIds.add(record.id);
-
-            // 清理关联可视化目录，并清干净 RPC 后可能残留的 .jsonl / .jsonl.zst 副本
-            const visFreed = store.deleteVisualizationDirs(
-              record.visualizationPaths,
-            );
-            const residualRolloutFreed = store.deleteRolloutFiles(
-              record.rolloutPaths,
-            );
-            const rolloutFreed = Math.max(
-              rolloutSizeBefore.get(record.id) ?? 0,
-              residualRolloutFreed,
-            );
-            totalFreedBytes += rolloutFreed + visFreed;
-
-            details.push(t().codex.deletedViaAppServer(record.title));
-          } else if (rpcFailedSet.has(record.id) || !rpcSuccessSet.has(record.id)) {
-            fallbackRecords.push(record);
-          }
-        }
-      } else {
-        fallbackRecords.push(...rpcCandidates);
-      }
-
-      for (const record of fallbackRecords) {
-        totalFreedBytes += store.deleteRecordFiles(record);
-        deletedIds.add(record.id);
-
-        const note = record.hasLiveChildren
-          ? t().codex.noteBranchUnlinked
-          : record.isMissingFile
-            ? t().codex.noteMissingCursor
-            : t().codex.noteOfflineCleanup;
-        details.push(t().codex.deletedLocally(record.title, note));
-      }
-
-      if (deletedIds.size > 0) {
-        const { errors } = await store.syncStorageAfterDeletion(deletedIds);
-        if (errors.length > 0) {
-          for (const err of errors) {
-            details.push(t().codex.dbSyncWarning(err));
-          }
-        } else {
-          details.push(t().codex.dbSyncSuccess);
-        }
-        invalidateCache();
-      }
-
-      return {
-        itemCount: deletedIds.size,
-        totalFreedBytes,
-        details,
-      };
+      return executeRecordDeletions(selectedRecords, snapshot, {
+        deletePhysicalRollouts: true,
+      });
     },
 
     async listMaintenancePlans(): Promise<MaintenancePlan[]> {
@@ -625,32 +851,10 @@ export function createCodexManager(
         };
       }
 
-      let totalFreedBytes = 0;
-      for (const record of targetRecords) {
-        if (rule.deletePhysicalRollouts) {
-          totalFreedBytes += store.deleteRecordFiles(record);
-        } else {
-          // cleanMissingFiles 仍需清理关联的可视化目录残留
-          totalFreedBytes += store.deleteVisualizationDirs(
-            record.visualizationPaths,
-          );
-        }
-      }
-
-      const targetIds = targetRecords.map((r) => r.id);
-      const { errors } = await store.syncStorageAfterDeletion(targetIds);
-      invalidateCache();
-
-      const details = [rule.formatDetail(targetIds.length, totalFreedBytes)];
-      for (const err of errors) {
-        details.push(t().codex.dbSyncWarning(err));
-      }
-
-      return {
-        itemCount: targetIds.length,
-        totalFreedBytes,
-        details,
-      };
+      return executeRecordDeletions(targetRecords, snapshot, {
+        deletePhysicalRollouts: rule.deletePhysicalRollouts,
+        formatSummary: rule.formatDetail,
+      });
     },
   };
 }

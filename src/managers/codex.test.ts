@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,9 +8,11 @@ import zlib from "node:zlib";
 import { openSqlite } from "../sqlite-compat.ts";
 import {
   createCodexAppServer,
+  findCodexBinary,
   type CodexAppServer,
 } from "./codex/app-server.ts";
 import { createCodexManager } from "./codex/index.ts";
+import { resolveCodexRoot } from "./codex/store.ts";
 
 function makeSandboxDir(prefix: string): string {
   const dir = path.join(
@@ -87,6 +90,133 @@ async function initLogsDb(dbPath: string) {
     CREATE TABLE logs (thread_id TEXT, msg TEXT);
   `);
   return db;
+}
+
+async function simulateAppServerDelete(
+  sandbox: string,
+  id: string,
+  rolloutToRemove?: string,
+) {
+  if (rolloutToRemove && fs.existsSync(rolloutToRemove)) {
+    fs.rmSync(rolloutToRemove);
+  }
+  const stateDbPath = path.join(sandbox, "state_5.sqlite");
+  if (fs.existsSync(stateDbPath)) {
+    const db = await openSqlite(stateDbPath, { readonly: false });
+    db.prepare("DELETE FROM threads WHERE LOWER(id) = LOWER(?)").run(id);
+    db.prepare(
+      "DELETE FROM thread_spawn_edges WHERE LOWER(parent_thread_id) = LOWER(?) OR LOWER(child_thread_id) = LOWER(?)",
+    ).run(id, id);
+    db.prepare(
+      "DELETE FROM thread_read_receipts WHERE LOWER(thread_id) = LOWER(?)",
+    ).run(id);
+    db.close();
+  }
+  const historyDbPath = path.join(sandbox, "thread_history_1.sqlite");
+  if (fs.existsSync(historyDbPath)) {
+    const db = await openSqlite(historyDbPath, { readonly: false });
+    db.prepare(
+      "DELETE FROM thread_items WHERE LOWER(thread_id) = LOWER(?)",
+    ).run(id);
+    db.prepare(
+      "DELETE FROM thread_turns WHERE LOWER(thread_id) = LOWER(?)",
+    ).run(id);
+    db.close();
+  }
+  const indexPath = path.join(sandbox, "session_index.jsonl");
+  if (fs.existsSync(indexPath)) {
+    const kept = fs
+      .readFileSync(indexPath, "utf8")
+      .split(/\r?\n/)
+      .filter((line) => line.trim())
+      .filter((line) => {
+        try {
+          const parsed = JSON.parse(line) as { id?: string };
+          return parsed.id?.toLowerCase() !== id.toLowerCase();
+        } catch {
+          return true;
+        }
+      });
+    fs.writeFileSync(indexPath, kept.length > 0 ? kept.join("\n") + "\n" : "");
+  }
+}
+
+async function acquireRealOsFileLock(
+  lockPath: string,
+): Promise<{ release: () => Promise<void> }> {
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  if (!fs.existsSync(lockPath)) {
+    fs.writeFileSync(lockPath, "lock");
+  }
+
+  let child: ChildProcessWithoutNullStreams;
+  if (process.platform === "win32") {
+    const psScript = [
+      `$p = '${lockPath.replace(/'/g, "''")}'`,
+      `$fs = [System.IO.File]::Open($p, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::ReadWrite)`,
+      `$fs.Lock(0, 1)`,
+      `[Console]::Out.WriteLine('LOCKED')`,
+      `[Console]::Out.Flush()`,
+      `[void][Console]::In.ReadLine()`,
+      `$fs.Unlock(0, 1)`,
+      `$fs.Close()`,
+    ].join("; ");
+    child = spawn("pwsh", ["-NoProfile", "-Command", psScript], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+  } else {
+    const pyScript = [
+      "import fcntl, sys",
+      `f = open(${JSON.stringify(lockPath)}, "r+")`,
+      "fcntl.flock(f.fileno(), fcntl.LOCK_EX)",
+      "print('LOCKED', flush=True)",
+      "sys.stdin.readline()",
+      "f.close()",
+    ].join("\n");
+    child = spawn("python3", ["-c", pyScript], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error(`Timed out acquiring real file lock: ${stderr}`));
+    }, 10_000);
+    child.stdout.on("data", (chunk) => {
+      stdout += String(chunk);
+      if (stdout.includes("LOCKED")) {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += String(chunk);
+    });
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on("exit", (code) => {
+      if (!stdout.includes("LOCKED")) {
+        clearTimeout(timer);
+        reject(new Error(`Lock holder exited early (${code}): ${stderr}`));
+      }
+    });
+  });
+
+  return {
+    async release() {
+      if (child.exitCode !== null) return;
+      await new Promise<void>((resolve) => {
+        child.once("exit", () => resolve());
+        child.stdin.write("\n");
+        child.stdin.end();
+      });
+    },
+  };
 }
 
 test("Codex manager handles scanning, routed deletes, branch protection, maintenance, orphan databases, and zstd/long-line parsing", async (t) => {
@@ -385,28 +515,45 @@ test("Codex manager handles scanning, routed deletes, branch protection, mainten
     .run(idOrphanDbOnly, "orphan-log");
   logsDb.close();
 
-  // Mock App Server：删除 idActiveRpc（故意留着 sibling .zst 验证残留清理），对 idFallbackActive 返回失败
+  // Mock App Server：模拟真实 App Server 删除（同步删 DB 与 session_index），对 idActiveRpc 故意留着 sibling .zst 验证残留清理，对 idFallbackActive 返回失败
   const rpcReceivedIds: string[] = [];
+  let sessionOpenCount = 0;
+  let sessionCloseCount = 0;
   let appServerAvailable = true;
   const fakeAppServer: CodexAppServer = {
     isAvailable: () => appServerAvailable,
+    async openSession() {
+      sessionOpenCount += 1;
+      return {
+        async listLoadedThreads() {
+          return [];
+        },
+        async listDescendants() {
+          return [];
+        },
+        async deleteThread(id: string) {
+          rpcReceivedIds.push(id);
+          if (id === idActiveRpc) {
+            await simulateAppServerDelete(sandbox, id, activeJsonl);
+            return { ok: true };
+          }
+          if (id === idArchivedPlain) {
+            await simulateAppServerDelete(sandbox, id, archivedPlainPath);
+            return { ok: true };
+          }
+          return { ok: false, error: "simulated rpc failure" };
+        },
+        close() {
+          sessionCloseCount += 1;
+        },
+      };
+    },
     async deleteThreads(ids: string[]) {
       rpcReceivedIds.push(...ids);
-      const deletedIds: string[] = [];
-      const failedIds: string[] = [];
-      for (const id of ids) {
-        if (id === idActiveRpc) {
-          // 模拟 App Server 仅删了 .jsonl，遗留了 .jsonl.zst 副本
-          if (fs.existsSync(activeJsonl)) fs.rmSync(activeJsonl);
-          deletedIds.push(id);
-        } else {
-          failedIds.push(id);
-        }
-      }
       return {
-        deletedIds,
-        failedIds,
-        ...(failedIds.length > 0 ? { error: "simulated rpc failure" } : {}),
+        deletedIds: [],
+        failedIds: ids,
+        error: "should prefer openSession",
       };
     },
   };
@@ -567,7 +714,13 @@ test("Codex manager handles scanning, routed deletes, branch protection, mainten
   ]);
   const delRes = await manager.deleteConversations(delPlan);
   assert.equal(delRes.itemCount, 2);
-  assert.deepEqual(rpcReceivedIds, [idActiveRpc, idFallbackActive]);
+  assert.deepEqual(rpcReceivedIds, [
+    idArchivedPlain,
+    idActiveRpc,
+    idFallbackActive,
+  ]);
+  assert.equal(sessionOpenCount, sessionCloseCount, "每次打开的 session 都必须 close");
+  assert.ok(sessionOpenCount >= 2);
   assert.equal(fs.existsSync(activeJsonl), false);
   assert.equal(
     fs.existsSync(activeSiblingZst),
@@ -779,5 +932,641 @@ rl.on("line", (line) => {
     crashRes.error?.includes("提前退出") ||
       crashRes.error?.includes("exited early") ||
       crashRes.error?.includes("stderr"),
+  );
+});
+
+test("resolveCodexRoot honors CODEX_HOME and findCodexBinary selects newest IDE extension binary", (t) => {
+  const sandbox = makeSandboxDir("test-codex-env-discovery");
+  t.after(() => cleanupDir(sandbox));
+
+  const envKeys = [
+    "CODEX_HOME",
+    "CODEX_BIN",
+    "CODEX_PATH",
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+  ] as const;
+  const savedEnv = new Map<string, string | undefined>();
+  for (const key of envKeys) {
+    savedEnv.set(key, process.env[key]);
+  }
+  t.after(() => {
+    for (const key of envKeys) {
+      const value = savedEnv.get(key);
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  const customCodexHome = path.join(sandbox, "custom-codex-home");
+  process.env.CODEX_HOME = customCodexHome;
+  assert.equal(resolveCodexRoot(), path.resolve(customCodexHome));
+  assert.equal(
+    resolveCodexRoot(path.join(sandbox, "override")),
+    path.join(sandbox, "override"),
+  );
+
+  // verify manager reports the real missing CODEX_HOME path
+  const managerFromEnv = createCodexManager({
+    appServer: {
+      isAvailable: () => false,
+      async deleteThreads(ids) {
+        return { deletedIds: [], failedIds: ids };
+      },
+    },
+  });
+  assert.equal(managerFromEnv.rootPath, path.resolve(customCodexHome));
+
+  // IDE extension discovery picking newest mtimeMs
+  const fakeHome = path.join(sandbox, "home");
+  const isWin = process.platform === "win32";
+  const binName = isWin ? "codex.exe" : "codex";
+  const targetPlatform =
+    process.platform === "darwin"
+      ? "macos"
+      : process.platform === "win32"
+        ? "windows"
+        : "linux";
+  const targetArch =
+    process.arch === "arm64" ? "aarch64" : "x86_64";
+  const target = `${targetPlatform}-${targetArch}`;
+
+  const oldBinDir = path.join(
+    fakeHome,
+    ".vscode",
+    "extensions",
+    "openai.chatgpt-0.1.0",
+    "bin",
+    target,
+  );
+  const newBinDir = path.join(
+    fakeHome,
+    ".vscode-insiders",
+    "extensions",
+    "openai.chatgpt-0.2.0",
+    "bin",
+    target,
+  );
+  fs.mkdirSync(oldBinDir, { recursive: true });
+  fs.mkdirSync(newBinDir, { recursive: true });
+  const oldBin = path.join(oldBinDir, binName);
+  const newBin = path.join(newBinDir, binName);
+  fs.writeFileSync(oldBin, "old");
+  fs.writeFileSync(newBin, "new");
+  fs.utimesSync(oldBin, new Date("2025-01-01T00:00:00Z"), new Date("2025-01-01T00:00:00Z"));
+  fs.utimesSync(newBin, new Date("2026-06-01T00:00:00Z"), new Date("2026-06-01T00:00:00Z"));
+
+  delete process.env.CODEX_BIN;
+  delete process.env.CODEX_PATH;
+  process.env.PATH = "";
+  process.env.HOME = fakeHome;
+  process.env.USERPROFILE = fakeHome;
+  delete process.env.APPDATA;
+  delete process.env.LOCALAPPDATA;
+
+  assert.equal(findCodexBinary(), newBin);
+});
+
+test("Codex manager parses source.subagent.thread_spawn.parent_thread_id and JSON-string/object guardian source", async (t) => {
+  const sandbox = makeSandboxDir("test-codex-meta");
+  t.after(() => cleanupDir(sandbox));
+
+  const sessionsDir = path.join(sandbox, "sessions");
+  fs.mkdirSync(sessionsDir, { recursive: true });
+  const projectRoot = path.join(sandbox, "proj");
+
+  const idParent = "10101010-1010-4010-8010-101010101010";
+  const idSpawnObj = "20202020-2020-4020-8020-202020202020";
+  const idSpawnJsonStr = "30303030-3030-4030-8030-303030303030";
+  const idGuardianJsonStr = "40404040-4040-4040-8040-404040404040";
+  const idGuardianObj = "50505050-5050-4050-8050-505050505050";
+
+  fs.writeFileSync(
+    path.join(sessionsDir, `rollout-${idParent}.jsonl`),
+    JSON.stringify({ payload: { id: idParent, cwd: projectRoot } }) + "\n",
+  );
+  fs.writeFileSync(
+    path.join(sessionsDir, `rollout-${idSpawnObj}.jsonl`),
+    JSON.stringify({
+      payload: {
+        id: idSpawnObj,
+        cwd: projectRoot,
+        source: { subagent: { thread_spawn: { parent_thread_id: idParent } } },
+      },
+    }) + "\n",
+  );
+  fs.writeFileSync(
+    path.join(sessionsDir, `rollout-${idSpawnJsonStr}.jsonl`),
+    JSON.stringify({
+      payload: {
+        id: idSpawnJsonStr,
+        cwd: projectRoot,
+        source: JSON.stringify({
+          subagent: { thread_spawn: { parent_thread_id: idParent } },
+        }),
+      },
+    }) + "\n",
+  );
+  fs.writeFileSync(
+    path.join(sessionsDir, `rollout-${idGuardianJsonStr}.jsonl`),
+    JSON.stringify({
+      payload: {
+        id: idGuardianJsonStr,
+        cwd: projectRoot,
+        source: JSON.stringify({ subagent: { other: "guardian" } }),
+      },
+    }) + "\n",
+  );
+  fs.writeFileSync(
+    path.join(sessionsDir, `rollout-${idGuardianObj}.jsonl`),
+    JSON.stringify({
+      payload: {
+        id: idGuardianObj,
+        cwd: projectRoot,
+        source: { subagent: { other: "guardian" } },
+      },
+    }) + "\n",
+  );
+
+  const manager = createCodexManager({
+    rootPath: sandbox,
+    appServer: {
+      isAvailable: () => false,
+      async deleteThreads(ids) {
+        return { deletedIds: [], failedIds: ids };
+      },
+    },
+  });
+
+  const projects = await manager.listProjects();
+  const convos = await manager.listConversations(projects[0].id);
+  const byId = new Map(convos.map((c) => [c.id, c]));
+
+  assert.equal(byId.get(idParent)?.lineage?.hasLiveChildren, true);
+  assert.equal(byId.get(idSpawnObj)?.lineage?.parent?.id, idParent);
+  assert.equal(byId.get(idSpawnObj)?.origin, "subagent");
+  assert.equal(byId.get(idSpawnJsonStr)?.lineage?.parent?.id, idParent);
+  assert.equal(byId.get(idSpawnJsonStr)?.origin, "subagent");
+  assert.equal(byId.get(idGuardianJsonStr)?.origin, "guardian");
+  assert.equal(byId.get(idGuardianObj)?.origin, "guardian");
+});
+
+test("Codex manager skips loaded and writer-locked sessions in both deleteConversations and runMaintenancePlan", async (t) => {
+  const sandbox = makeSandboxDir("test-codex-active-locks");
+  t.after(() => cleanupDir(sandbox));
+
+  const sessionsDir = path.join(sandbox, "sessions");
+  const archivedDir = path.join(sandbox, "archived_sessions");
+  const locksDir = path.join(sandbox, "thread-writer-locks");
+  fs.mkdirSync(sessionsDir, { recursive: true });
+  fs.mkdirSync(archivedDir, { recursive: true });
+  fs.mkdirSync(locksDir, { recursive: true });
+
+  const projectRoot = path.join(sandbox, "active-proj");
+  const idLoaded = "61616161-6161-4161-8161-616161616161";
+  const idLocked = "62626262-6262-4262-8262-626262626262";
+  const idSafeArchived = "63636363-6363-4363-8363-636363636363";
+  const idSafeActive = "64646464-6464-4464-8464-646464646464";
+
+  const loadedPath = path.join(archivedDir, `rollout-${idLoaded}.jsonl`);
+  const lockedPath = path.join(archivedDir, `rollout-${idLocked}.jsonl`);
+  const safeArchivedPath = path.join(
+    archivedDir,
+    `rollout-${idSafeArchived}.jsonl`,
+  );
+  const safeActivePath = path.join(sessionsDir, `rollout-${idSafeActive}.jsonl`);
+
+  for (const [id, filePath] of [
+    [idLoaded, loadedPath],
+    [idLocked, lockedPath],
+    [idSafeArchived, safeArchivedPath],
+    [idSafeActive, safeActivePath],
+  ] as const) {
+    fs.writeFileSync(
+      filePath,
+      JSON.stringify({ payload: { id, cwd: projectRoot } }) + "\n",
+    );
+  }
+
+  const lockFilePath = path.join(locksDir, `${idLocked}.lock`);
+  fs.writeFileSync(lockFilePath, "held-lock-content");
+  const lockHolder = await acquireRealOsFileLock(lockFilePath);
+  t.after(() => lockHolder.release());
+
+  const rpcDeleted: string[] = [];
+  const fakeAppServer: CodexAppServer = {
+    isAvailable: () => true,
+    async openSession() {
+      return {
+        async listLoadedThreads() {
+          return [idLoaded.toUpperCase()];
+        },
+        async listDescendants() {
+          return [];
+        },
+        async deleteThread(id: string) {
+          rpcDeleted.push(id);
+          const targetFile =
+            id === idSafeArchived ? safeArchivedPath : safeActivePath;
+          if (fs.existsSync(targetFile)) fs.rmSync(targetFile);
+          return { ok: true };
+        },
+        close() {},
+      };
+    },
+    async deleteThreads(ids) {
+      return { deletedIds: [], failedIds: ids };
+    },
+  };
+
+  const manager = createCodexManager({
+    rootPath: sandbox,
+    appServer: fakeAppServer,
+  });
+
+  // 1. Batch maintenance skips both loaded and locked archived sessions
+  const maintRes = await manager.runMaintenancePlan("cleanArchived");
+  assert.equal(maintRes.itemCount, 1);
+  assert.deepEqual(rpcDeleted, [idSafeArchived]);
+  assert.equal(fs.existsSync(safeArchivedPath), false);
+  assert.equal(fs.existsSync(loadedPath), true);
+  assert.equal(fs.existsSync(lockedPath), true);
+  assert.equal(
+    fs.statSync(lockFilePath).size,
+    Buffer.byteLength("held-lock-content", "utf8"),
+  );
+  assert.ok(
+    maintRes.details.some(
+      (d) =>
+        d.includes("loaded") ||
+        d.includes("加载"),
+    ),
+  );
+  assert.ok(
+    maintRes.details.some(
+      (d) =>
+        d.includes("writer lock") ||
+        d.includes("写入锁"),
+    ),
+  );
+
+  // 2. deleteConversations also skips loaded and locked sessions and emits planDelete warning
+  const projects = await manager.listProjects();
+  const plan = await manager.planDelete(projects[0].id, [
+    idLoaded,
+    idLocked,
+    idSafeActive,
+  ]);
+  assert.ok(
+    plan.warnings.some(
+      (w) => w.message.includes("writer lock") || w.message.includes("写入锁"),
+    ),
+  );
+  const delRes = await manager.deleteConversations(plan);
+  assert.equal(delRes.itemCount, 1);
+  assert.deepEqual(rpcDeleted, [idSafeArchived, idSafeActive]);
+  assert.equal(fs.existsSync(safeActivePath), false);
+  assert.equal(fs.existsSync(loadedPath), true);
+  assert.equal(fs.existsSync(lockedPath), true);
+
+  // 3. Release lock and confirm lock file contents were never truncated or modified
+  await lockHolder.release();
+  assert.equal(fs.readFileSync(lockFilePath, "utf8"), "held-lock-content");
+});
+
+test("Codex maintenance routes cleanArchived, cleanGuardians, and cleanOrphans through RPC session with fallback", async (t) => {
+  const sandbox = makeSandboxDir("test-codex-maint-rpc");
+  t.after(() => cleanupDir(sandbox));
+
+  const sessionsDir = path.join(sandbox, "sessions");
+  const archivedDir = path.join(sandbox, "archived_sessions");
+  fs.mkdirSync(sessionsDir, { recursive: true });
+  fs.mkdirSync(archivedDir, { recursive: true });
+  const projectRoot = path.join(sandbox, "rpc-maint-proj");
+
+  const idArchOk = "71717171-7171-4171-8171-717171717171";
+  const idArchFallback = "72727272-7272-4272-8272-727272727272";
+  const idGuardian = "73737373-7373-4373-8373-737373737373";
+  const idOrphan = "74747474-7474-4474-8474-747474747474";
+  const idDeadParent = "75757575-7575-4575-8575-757575757575";
+
+  const archOkPath = path.join(archivedDir, `rollout-${idArchOk}.jsonl`);
+  const archFallbackPath = path.join(
+    archivedDir,
+    `rollout-${idArchFallback}.jsonl`,
+  );
+  const guardianPath = path.join(sessionsDir, `rollout-${idGuardian}.jsonl`);
+  const orphanPath = path.join(sessionsDir, `rollout-${idOrphan}.jsonl`);
+
+  fs.writeFileSync(
+    archOkPath,
+    JSON.stringify({ payload: { id: idArchOk, cwd: projectRoot } }) + "\n",
+  );
+  fs.writeFileSync(
+    archFallbackPath,
+    JSON.stringify({ payload: { id: idArchFallback, cwd: projectRoot } }) + "\n",
+  );
+  fs.writeFileSync(
+    guardianPath,
+    JSON.stringify({
+      payload: {
+        id: idGuardian,
+        cwd: projectRoot,
+        source: { subagent: { other: "guardian" } },
+      },
+    }) + "\n",
+  );
+  fs.writeFileSync(
+    orphanPath,
+    JSON.stringify({
+      payload: { id: idOrphan, cwd: projectRoot, parent_id: idDeadParent },
+    }) + "\n",
+  );
+
+  // Seed session_index.jsonl to verify RPC-deleted IDs are NOT silently rewritten by local fallback
+  const indexPath = path.join(sandbox, "session_index.jsonl");
+  fs.writeFileSync(
+    indexPath,
+    [
+      JSON.stringify({ id: idArchOk, thread_name: "arch-ok" }),
+      JSON.stringify({ id: idArchFallback, thread_name: "arch-fallback" }),
+      JSON.stringify({ id: idGuardian, thread_name: "guardian" }),
+      JSON.stringify({ id: idOrphan, thread_name: "orphan" }),
+    ].join("\n") + "\n",
+  );
+
+  const calls: string[] = [];
+  let opened = 0;
+  let closed = 0;
+
+  const fakeAppServer: CodexAppServer = {
+    isAvailable: () => true,
+    async openSession() {
+      opened += 1;
+      return {
+        async listLoadedThreads() {
+          return [];
+        },
+        async listDescendants() {
+          return [];
+        },
+        async deleteThread(id: string) {
+          calls.push(id);
+          if (id === idArchFallback) {
+            return { ok: false, error: "denied" };
+          }
+          await simulateAppServerDelete(
+            sandbox,
+            id,
+            id === idArchOk
+              ? archOkPath
+              : id === idGuardian
+                ? guardianPath
+                : orphanPath,
+          );
+          return { ok: true };
+        },
+        close() {
+          closed += 1;
+        },
+      };
+    },
+    async deleteThreads(ids) {
+      return { deletedIds: [], failedIds: ids };
+    },
+  };
+
+  const manager = createCodexManager({
+    rootPath: sandbox,
+    appServer: fakeAppServer,
+  });
+
+  const archRes = await manager.runMaintenancePlan("cleanArchived");
+  assert.equal(archRes.itemCount, 2);
+  assert.equal(fs.existsSync(archOkPath), false);
+  assert.equal(fs.existsSync(archFallbackPath), false);
+
+  const guardRes = await manager.runMaintenancePlan("cleanGuardians");
+  assert.equal(guardRes.itemCount, 1);
+  assert.equal(fs.existsSync(guardianPath), false);
+
+  const orphanRes = await manager.runMaintenancePlan("cleanOrphans");
+  assert.equal(orphanRes.itemCount, 1);
+  assert.equal(fs.existsSync(orphanPath), false);
+
+  assert.deepEqual(
+    new Set(calls),
+    new Set([idArchOk, idArchFallback, idGuardian, idOrphan]),
+  );
+  assert.equal(opened, 3);
+  assert.equal(closed, 3);
+  assert.equal(fs.readFileSync(indexPath, "utf8").trim(), "");
+});
+
+test("Codex manager reports post-delete residuals read-only without mutating DB or session_index.jsonl", async (t) => {
+  const sandbox = makeSandboxDir("test-codex-residuals");
+  t.after(() => cleanupDir(sandbox));
+
+  const sessionsDir = path.join(sandbox, "sessions");
+  fs.mkdirSync(sessionsDir, { recursive: true });
+  const projectRoot = path.join(sandbox, "residual-proj");
+  const idGhost = "81818181-8181-4181-8181-818181818181";
+  const ghostPath = path.join(sessionsDir, `rollout-${idGhost}.jsonl`);
+  fs.writeFileSync(
+    ghostPath,
+    JSON.stringify({ payload: { id: idGhost, cwd: projectRoot } }) + "\n",
+  );
+
+  const stateDbPath = path.join(sandbox, "state_5.sqlite");
+  const stateDb = await initCodexStateDb(stateDbPath);
+  stateDb
+    .prepare(
+      "INSERT INTO threads (id, title, archived, rollout_path, cwd) VALUES (?, ?, 0, ?, ?)",
+    )
+    .run(idGhost, "Ghost Thread", ghostPath, projectRoot);
+  stateDb.close();
+
+  const historyDbPath = path.join(sandbox, "thread_history_1.sqlite");
+  const histDb = await initThreadHistoryDb(historyDbPath);
+  histDb
+    .prepare("INSERT INTO thread_items (thread_id, body) VALUES (?, ?)")
+    .run(idGhost, "residual-item");
+  histDb.close();
+
+  const indexPath = path.join(sandbox, "session_index.jsonl");
+  fs.writeFileSync(
+    indexPath,
+    JSON.stringify({ id: idGhost, thread_name: "Ghost Thread" }) + "\n",
+  );
+
+  // RPC claims success but leaves DB & session_index rows behind
+  const fakeAppServer: CodexAppServer = {
+    isAvailable: () => true,
+    async openSession() {
+      return {
+        async listLoadedThreads() {
+          return [];
+        },
+        async listDescendants() {
+          return [];
+        },
+        async deleteThread() {
+          if (fs.existsSync(ghostPath)) fs.rmSync(ghostPath);
+          return { ok: true };
+        },
+        close() {},
+      };
+    },
+    async deleteThreads(ids) {
+      return { deletedIds: ids, failedIds: [] };
+    },
+  };
+
+  const manager = createCodexManager({
+    rootPath: sandbox,
+    appServer: fakeAppServer,
+  });
+
+  const projects = await manager.listProjects();
+  const plan = await manager.planDelete(projects[0].id, [idGhost]);
+  const res = await manager.deleteConversations(plan);
+
+  assert.equal(res.itemCount, 1);
+  assert.ok(
+    res.details.some(
+      (d) => d.includes("residual") || d.includes("残留"),
+    ),
+    `expected residual warning in details, got: ${JSON.stringify(res.details)}`,
+  );
+  assert.ok(res.details.some((d) => d.includes("state_5.sqlite:threads")));
+  assert.ok(res.details.some((d) => d.includes("session_index.jsonl")));
+  assert.ok(
+    res.details.some((d) => d.includes("thread_history_1.sqlite:thread_items")),
+  );
+
+  // Verify strictly read-only: DB rows and session_index.jsonl must remain intact
+  const checkState = await openSqlite(stateDbPath, { readonly: true });
+  const stateRows = checkState.prepare("SELECT id FROM threads").all();
+  checkState.close();
+  assert.equal(stateRows.length, 1);
+
+  const checkHist = await openSqlite(historyDbPath, { readonly: true });
+  const histRows = checkHist.prepare("SELECT thread_id FROM thread_items").all();
+  checkHist.close();
+  assert.equal(histRows.length, 1);
+
+  assert.ok(fs.readFileSync(indexPath, "utf8").includes(idGhost));
+});
+
+test("Codex manager handles failing openSession without calling deleteThreads and breaks on mid-batch deleteThread throw", async (t) => {
+  const sandbox = makeSandboxDir("test-codex-session-errors");
+  t.after(() => cleanupDir(sandbox));
+
+  const sessionsDir = path.join(sandbox, "sessions");
+  fs.mkdirSync(sessionsDir, { recursive: true });
+  const projectRoot = path.join(sandbox, "err-proj");
+
+  // Case A: openSession() throws -> must NOT call legacy deleteThreads(), falls back locally
+  const idOpenFail = "91919191-9191-4191-8191-919191919191";
+  const openFailPath = path.join(sessionsDir, `rollout-${idOpenFail}.jsonl`);
+  fs.writeFileSync(
+    openFailPath,
+    JSON.stringify({ payload: { id: idOpenFail, cwd: projectRoot } }) + "\n",
+  );
+
+  let legacyDeleteCalls = 0;
+  const openFailManager = createCodexManager({
+    rootPath: sandbox,
+    appServer: {
+      isAvailable: () => true,
+      async openSession() {
+        throw new Error("spawn failed");
+      },
+      async deleteThreads(ids) {
+        legacyDeleteCalls += 1;
+        return { deletedIds: ids, failedIds: [] };
+      },
+    },
+  });
+
+  const projectsA = await openFailManager.listProjects();
+  const planA = await openFailManager.planDelete(projectsA[0].id, [idOpenFail]);
+  const resA = await openFailManager.deleteConversations(planA);
+  assert.equal(resA.itemCount, 1);
+  assert.equal(legacyDeleteCalls, 0);
+  assert.equal(fs.existsSync(openFailPath), false);
+  assert.ok(resA.details.some((d) => d.includes("spawn failed")));
+
+  // Case B: session.deleteThread() throws mid-batch -> stops calling deleteThread(), falls back remaining locally, closes session
+  const idOk = "92929292-9292-4292-8292-929292929292";
+  const idCrash = "93939393-9393-4393-8393-939393939393";
+  const idAfter = "94949494-9494-4494-8494-949494949494";
+  const okPath = path.join(sessionsDir, `rollout-${idOk}.jsonl`);
+  const crashPath = path.join(sessionsDir, `rollout-${idCrash}.jsonl`);
+  const afterPath = path.join(sessionsDir, `rollout-${idAfter}.jsonl`);
+
+  for (const [id, filePath] of [
+    [idOk, okPath],
+    [idCrash, crashPath],
+    [idAfter, afterPath],
+  ] as const) {
+    fs.writeFileSync(
+      filePath,
+      JSON.stringify({ payload: { id, cwd: projectRoot } }) + "\n",
+    );
+  }
+
+  const calledIds: string[] = [];
+  let closedCount = 0;
+  const crashManager = createCodexManager({
+    rootPath: sandbox,
+    appServer: {
+      isAvailable: () => true,
+      async openSession() {
+        return {
+          async listLoadedThreads() {
+            return [];
+          },
+          async listDescendants() {
+            return [];
+          },
+          async deleteThread(id: string) {
+            calledIds.push(id);
+            if (id === idOk) {
+              if (fs.existsSync(okPath)) fs.rmSync(okPath);
+              return { ok: true };
+            }
+            throw new Error("transport crashed");
+          },
+          close() {
+            closedCount += 1;
+          },
+        };
+      },
+      async deleteThreads(ids) {
+        return { deletedIds: [], failedIds: ids };
+      },
+    },
+  });
+
+  const projectsB = await crashManager.listProjects({ forceRefresh: true });
+  const planB = await crashManager.planDelete(projectsB[0].id, [
+    idOk,
+    idCrash,
+    idAfter,
+  ]);
+  const resB = await crashManager.deleteConversations(planB);
+  assert.equal(resB.itemCount, 3);
+  assert.deepEqual(calledIds, [idOk, idCrash]);
+  assert.equal(closedCount, 1);
+  assert.equal(fs.existsSync(okPath), false);
+  assert.equal(fs.existsSync(crashPath), false);
+  assert.equal(fs.existsSync(afterPath), false);
+  assert.equal(
+    resB.details.filter((d) => d.includes("transport crashed")).length,
+    1,
   );
 });
