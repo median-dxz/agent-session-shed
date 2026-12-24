@@ -72,7 +72,7 @@ pnpm run dev
 
 ```bash
 pnpm run build
-pnpm link --global
+pnpm add -g .
 ```
 
 完成后即可在任意终端直接运行：
