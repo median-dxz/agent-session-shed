@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-25
+
+### Added
+
+- Automatic English and Chinese CLI localization following `LC_ALL` -> `LC_MESSAGES` -> `LANG` -> system locale -> `en`
+- Active Codex session protection via `thread/loaded/list` and non-mutating `thread-writer-locks` checks
+- Read-only post-delete residual verification across Codex state DB, rollout files, `session_index.jsonl`, and thread history DBs
+- `CODEX_HOME` support and VS Code `openai.chatgpt-*` extension binary discovery
+
+### Changed
+
+- Unified manual Codex deletions and project-level batch maintenance (`cleanArchived`, `cleanGuardians`, `cleanMissingFiles`, `cleanOrphans`) to use Codex App Server RPC first and fall back to local cleanup only when needed
+- Added `source.subagent.thread_spawn.parent_thread_id` and JSON-encoded guardian source parsing for Codex sessions
+
 ## [1.0.1] - 2026-12-25
 
 ### Changed
