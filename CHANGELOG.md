@@ -7,12 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-25
+
+### Changed
+
+- Rewrote `README.md` in plain English with Quick Start and npm installation instructions
+- Added Chinese documentation in `README.zh-CN.md`
+
 ## [1.0.0] - 2026-12-24
 
 ### Added
 
-- 支持检视、清理与维护 **Claude Code**、**Codex**、**Antigravity** 与 **Antigravity CLI** 的本地会话及 SQLite/孤儿存储产物
-- 提供交互式 CLI（`agss` / `agent-session-shed`），支持批量选择、项目级/全局快捷维护与快速打开数据目录
-- 采用声明式删除计划（Plan-then-Execute）与安全护栏（路径白名单、符号链接拦截、原子替换与异常硬阻断）
-- 支持 Node.js `>=22.15.0` 内置 `node:sqlite`/`node:zlib` 与 Bun 原生 SQLite，零原生编译依赖
-
+- Interactive CLI (`agss` / `agent-session-shed`) for inspecting, deleting, and cleaning up local sessions across Claude Code, Codex, Antigravity, and Antigravity CLI
+- Pre-delete preview showing affected sessions, cascaded subagents, estimated freed space, and warnings before confirmation
+- Store-level orphan cleanup and per-project batch maintenance actions
+- Support for Node.js `>=22.15.0` built-in SQLite/Zstd and Bun native SQLite with no native addons
