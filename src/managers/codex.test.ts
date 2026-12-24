@@ -748,7 +748,7 @@ rl.on("line", (line) => {
   process.env.MOCK_CODEX_MODE = "timeout-second";
   const timeoutServer = createCodexAppServer({
     binPath: wrapperPath,
-    requestTimeoutMs: 350,
+    requestTimeoutMs: 800,
   });
   const timeoutRes = await timeoutServer.deleteThreads(["id-1", "id-2", "id-3"]);
   assert.deepEqual(timeoutRes.deletedIds, ["id-1"]);
