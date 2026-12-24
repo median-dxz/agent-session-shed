@@ -141,4 +141,4 @@ pnpm run test:bun    # Bun 测试套件
 
 ## License
 
-[MIT](package.json)
+[MIT](LICENSE)

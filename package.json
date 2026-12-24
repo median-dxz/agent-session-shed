@@ -4,6 +4,7 @@
   "description": "Interactive CLI for inspecting, pruning, and maintaining local sessions and SQLite artifacts across Claude Code, Codex, Antigravity, and Antigravity CLI.",
   "type": "module",
   "license": "MIT",
+  "repository": "https://github.com/median-dxz/agent-session-shed",
   "engines": {
     "node": ">=22.15.0"
   },
@@ -19,7 +20,8 @@
   "files": [
     "dist",
     "README.md",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "LICENSE"
   ],
   "scripts": {
     "dev": "tsx src/cli.ts",
